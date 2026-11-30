@@ -318,19 +318,29 @@ def test_generated_systemd_service_sets_pythonpath_and_install_dir(cli_env):
 # ---------- 5-minute scheduling + non-overlap (owner-approved, 2026-11-16) ----------------
 
 def test_monitor_timer_cadence_is_approximately_5_minutes(cli_env):
+    """v1.11.0: fixed, staggered OnCalendar scheduling (not OnUnitActiveSec) -- the real
+    production fix for the gradual-drift-into-lockstep incident. Monitor fires at :0 on a
+    5-minute cadence (the validated baseline applied on both IR1 and IR2)."""
     renewal_cli.cmd_install(argparse_namespace())
     content = Path(os.path.join(renewal_cli.SYSTEMD_OUT_DIR, "virt-renewal-monitor.timer")).read_text()
-    assert "OnUnitActiveSec=5min" in content
+    assert "OnCalendar=*-*-* *:0/5:00" in content
+    assert "AccuracySec=1s" in content
+    assert "RandomizedDelaySec=0" in content
+    assert not any(line.startswith("OnUnitActiveSec") for line in content.splitlines())
 
 
 def test_apply_timer_cadence_is_approximately_5_minutes_not_daily(cli_env):
     """Regression: the apply timer previously used OnCalendar=daily (its safe-by-default
-    review-only placeholder). Owner-approved activation requires prompt (~5min) application
-    after a genuine reset, matching the monitor's own cadence."""
+    review-only placeholder), then OnUnitActiveSec=5min (which drifted into lockstep with
+    monitor -- the real incident this v1.11.0 fix addresses). Apply now fires at :2, offset
+    from monitor's :0 on the same 5-minute cadence -- the validated IR1/IR2 baseline."""
     renewal_cli.cmd_install(argparse_namespace())
     content = Path(os.path.join(renewal_cli.SYSTEMD_OUT_DIR, "virt-renewal-apply.timer")).read_text()
-    assert "OnUnitActiveSec=5min" in content
+    assert "OnCalendar=*-*-* *:2/5:00" in content
+    assert "AccuracySec=1s" in content
+    assert "RandomizedDelaySec=0" in content
     assert "OnCalendar=daily" not in content
+    assert not any(line.startswith("OnUnitActiveSec") for line in content.splitlines())
 
 
 def test_readiness_notifier_cadence_unchanged_at_30_minutes():
@@ -358,17 +368,27 @@ def test_neither_timer_sets_persistent_true_no_catchup_run_on_enable(cli_env):
 def test_monitor_and_apply_services_share_the_same_flock_lock_path(cli_env):
     """Non-overlap guarantee: monitor and apply are two DIFFERENT systemd units (systemd only
     prevents a unit from running concurrently with ITSELF, not with a different unit), so they
-    must share one flock lock to serialize their access to the same SQLite ledger."""
+    must share one flock lock to serialize their access to the same SQLite ledger.
+
+    v1.11.0: `flock -n` (non-blocking, real production incident -- a lost race meant the
+    run was silently skipped with no wait and no loud error) replaced by a BOUNDED wait
+    (`-w 120 -E 75`, the validated baseline), never bare `-n` again."""
     renewal_cli.cmd_install(argparse_namespace())
     monitor_content = Path(os.path.join(renewal_cli.SYSTEMD_OUT_DIR, "virt-renewal-monitor.service")).read_text()
     apply_content = Path(os.path.join(renewal_cli.SYSTEMD_OUT_DIR, "virt-renewal-apply.service")).read_text()
     monitor_exec = [l for l in monitor_content.splitlines() if l.startswith("ExecStart=")][0]
     apply_exec = [l for l in apply_content.splitlines() if l.startswith("ExecStart=")][0]
-    assert "flock -n" in monitor_exec
-    assert "flock -n" in apply_exec
-    monitor_lock = monitor_exec.split("flock -n")[1].split()[0]
-    apply_lock = apply_exec.split("flock -n")[1].split()[0]
+    assert "flock -n" not in monitor_exec
+    assert "flock -n" not in apply_exec
+    assert "flock -w 120 -E 75" in monitor_exec
+    assert "flock -w 120 -E 75" in apply_exec
+    monitor_lock = monitor_exec.split("flock -w 120 -E 75")[1].split()[0]
+    apply_lock = apply_exec.split("flock -w 120 -E 75")[1].split()[0]
     assert monitor_lock == apply_lock == renewal_cli.TIXO_RENEWAL_LOCK_PATH
+    # Both units must declare SuccessExitStatus for the lock-timeout code, or systemd would
+    # mark a recoverable lock-contention run as a FAILED unit.
+    assert "SuccessExitStatus=75" in monitor_content
+    assert "SuccessExitStatus=3 75" in apply_content
 
 
 def test_apply_service_exec_still_uses_non_interactive_apply_due_only(cli_env):
@@ -1324,9 +1344,11 @@ def test_install_honors_custom_intervals_via_env_vars(cli_env, monkeypatch):
     monitor_content = Path(os.path.join(renewal_cli.SYSTEMD_OUT_DIR, "virt-renewal-monitor.timer")).read_text()
     apply_content = Path(os.path.join(renewal_cli.SYSTEMD_OUT_DIR, "virt-renewal-apply.timer")).read_text()
     notifier_content = Path(os.path.join(renewal_cli.SYSTEMD_OUT_DIR, "virt-renewal-readiness-notifier.timer")).read_text()
-    assert "OnUnitActiveSec=10min" in monitor_content
-    assert "OnUnitActiveSec=15min" in apply_content
-    assert "OnUnitActiveSec=60min" in notifier_content
+    # v1.11.0: fixed OnCalendar cadence, parameterized by the custom interval -- never
+    # OnUnitActiveSec again (see the lock-contention incident comment).
+    assert "OnCalendar=*-*-* *:0/10:00" in monitor_content
+    assert "OnCalendar=*-*-* *:2/15:00" in apply_content
+    assert "OnCalendar=*-*-* *:6/60:00" in notifier_content
 
 
 def test_write_systemd_units_is_the_single_shared_generator(cli_env):
@@ -1336,9 +1358,9 @@ def test_write_systemd_units_is_the_single_shared_generator(cli_env):
     renewal_cli.write_systemd_units(monitor_interval_min=20, apply_interval_min=20,
                                      notifier_interval_min=45)
     content = Path(os.path.join(renewal_cli.SYSTEMD_OUT_DIR, "virt-renewal-monitor.timer")).read_text()
-    assert "OnUnitActiveSec=20min" in content
+    assert "OnCalendar=*-*-* *:0/20:00" in content
     notifier_content = Path(os.path.join(renewal_cli.SYSTEMD_OUT_DIR, "virt-renewal-readiness-notifier.timer")).read_text()
-    assert "OnUnitActiveSec=45min" in notifier_content
+    assert "OnCalendar=*-*-* *:6/45:00" in notifier_content
 
 
 # ---------- v1.4: optional Textual UI install flow -- never automatic -------------------
@@ -1445,7 +1467,7 @@ def test_cmd_install_generates_backup_systemd_unit_as_oneshot_timer_pair(cli_env
     assert "Type=oneshot" in content
     assert "backup-scheduled-run" in content
     timer_content = Path(timer_path).read_text()
-    assert "OnUnitActiveSec=24h" in timer_content
+    assert "OnCalendar=*-*-* 00/24:07:00" in timer_content
 
 
 def test_write_backup_systemd_unit_custom_interval_does_not_touch_other_units(cli_env):
@@ -1457,10 +1479,10 @@ def test_write_backup_systemd_unit_custom_interval_does_not_touch_other_units(cl
     renewal_cli.write_backup_systemd_unit(interval_hours=6)
     monitor_content = Path(os.path.join(renewal_cli.SYSTEMD_OUT_DIR,
                                           "virt-renewal-monitor.timer")).read_text()
-    assert "OnUnitActiveSec=99min" in monitor_content
+    assert "OnCalendar=*-*-* *:0/99:00" in monitor_content
     timer_content = Path(os.path.join(renewal_cli.SYSTEMD_OUT_DIR,
                                         "virt-renewal-backup.timer")).read_text()
-    assert "OnUnitActiveSec=6h" in timer_content
+    assert "OnCalendar=*-*-* 00/6:07:00" in timer_content
 
 
 def test_uninstall_removes_backup_unit_files(cli_env):
@@ -2242,3 +2264,114 @@ def test_crash_between_applied_write_and_backlog_consumption_never_duplicates(cl
     total_ops = conn.execute("SELECT COUNT(*) FROM operations WHERE vpsid=88").fetchone()[0]
     conn.close()
     assert total_ops == 1, "the crash-recovery re-attempt must NEVER create a second write"
+
+
+# ---------- v1.11.0 P0: bounded lock wait, real end-to-end (not mocked) -------------------
+
+def test_flock_bounded_wait_blocks_then_succeeds_once_the_holder_releases(tmp_path):
+    """Real end-to-end proof (actual /usr/bin/flock subprocess, not mocked) that a second
+    process contending for the SAME lock file now WAITS and then SUCCEEDS once the first
+    holder releases it, instead of failing immediately the way bare `flock -n` did during
+    the real production incident. Exercises renewal_cli's actual LOCK_WAIT_TIMEOUT_SECONDS/
+    LOCK_CONFLICT_EXIT_CODE constants, not hardcoded numbers."""
+    import subprocess
+    import threading
+    import time as time_mod
+
+    lock_path = str(tmp_path / "test.lock")
+
+    def hold_lock_for(seconds):
+        subprocess.run(["flock", "-x", lock_path, "sleep", str(seconds)])
+
+    holder = threading.Thread(target=hold_lock_for, args=(2,))
+    holder.start()
+    time_mod.sleep(0.3)  # let the holder actually acquire the lock first
+
+    start = time_mod.monotonic()
+    result = subprocess.run(
+        ["flock", "-w", str(renewal_cli.LOCK_WAIT_TIMEOUT_SECONDS),
+         "-E", str(renewal_cli.LOCK_CONFLICT_EXIT_CODE), lock_path, "true"])
+    elapsed = time_mod.monotonic() - start
+    holder.join()
+
+    assert result.returncode == 0  # waited, then acquired and ran successfully
+    assert elapsed >= 1.0  # genuinely waited for the holder, did not fail immediately
+
+
+def test_flock_bounded_wait_exit_code_distinguishes_real_timeout_from_app_error(tmp_path):
+    """The dedicated LOCK_CONFLICT_EXIT_CODE must be returned ONLY when the lock itself could
+    never be acquired within the bounded wait -- never confusable with an app-level error
+    (exit 1) or a normal successful run (exit 0)."""
+    import subprocess
+    import threading
+    import time as time_mod
+
+    lock_path = str(tmp_path / "test2.lock")
+
+    def hold_lock_for(seconds):
+        subprocess.run(["flock", "-x", lock_path, "sleep", str(seconds)])
+
+    holder = threading.Thread(target=hold_lock_for, args=(3,))
+    holder.start()
+    time_mod.sleep(0.3)
+
+    # A short bounded wait (well under the holder's 3s hold) must time out and report the
+    # dedicated conflict exit code, never 0 or 1.
+    result = subprocess.run(["flock", "-w", "1", "-E", str(renewal_cli.LOCK_CONFLICT_EXIT_CODE),
+                              lock_path, "true"])
+    holder.join()
+    assert result.returncode == renewal_cli.LOCK_CONFLICT_EXIT_CODE
+
+
+def test_monitor_and_apply_cannot_run_concurrently_against_the_real_shared_lock(cli_env):
+    """Non-overlap guarantee, exercised for real: several concurrent attempts to acquire
+    renewal_cli's actual shared lock path (via the real flock binary, with the real -w/-E
+    flags this project's generated units use) are serialized by the kernel -- each either
+    runs to completion inside the bounded wait (returncode 0) or, if genuinely starved past
+    the full wait, reports the dedicated conflict exit code -- NEVER anything else, and in
+    particular never two overlapping writes to the shared marker file below."""
+    import subprocess
+    import threading
+
+    renewal_cli.cmd_install(argparse_namespace())
+    lock_path = os.path.join(renewal_cli.CONFIG_DIR, "concurrency-test.lock")
+    marker_path = os.path.join(renewal_cli.CONFIG_DIR, "concurrency-test.marker")
+    results = []
+    results_guard = threading.Lock()
+
+    def run_under_lock():
+        # Each run appends its own PID while holding the lock, sleeps briefly (simulating
+        # real monitor/apply work), then appends again -- if two runs ever genuinely
+        # overlapped, their PID blocks in the marker file would interleave instead of
+        # appearing as clean, non-interleaved pairs.
+        script = (
+            "import os, time\n"
+            f"with open({marker_path!r}, 'a') as f:\n"
+            "    f.write(f'START {os.getpid()}\\n')\n"
+            "    f.flush()\n"
+            "    time.sleep(0.3)\n"
+            "    f.write(f'END {os.getpid()}\\n')\n"
+        )
+        result = subprocess.run(
+            ["flock", "-w", str(renewal_cli.LOCK_WAIT_TIMEOUT_SECONDS),
+             "-E", str(renewal_cli.LOCK_CONFLICT_EXIT_CODE), lock_path,
+             "python3", "-c", script])
+        with results_guard:
+            results.append(result.returncode)
+
+    threads = [threading.Thread(target=run_under_lock) for _ in range(3)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+
+    assert all(rc == 0 for rc in results)  # bounded wait was ample; none hit the conflict code
+    lines = Path(marker_path).read_text().strip().splitlines()
+    # Every START must be immediately followed by its OWN matching END -- proof the lock
+    # genuinely serialized the three runs rather than letting any of them interleave.
+    assert len(lines) == 6
+    for i in range(0, 6, 2):
+        start_pid = lines[i].split()[1]
+        end_pid = lines[i + 1].split()[1]
+        assert lines[i].startswith("START") and lines[i + 1].startswith("END")
+        assert start_pid == end_pid

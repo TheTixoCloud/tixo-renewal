@@ -70,25 +70,85 @@ WRITE_APPROVAL_MARKER = os.path.join(CONFIG_DIR, "WRITE_APPROVED")
 # cron jobs (/run/virt-carryover-guard.lock etc.) -- not a new convention, the established one.
 TIXO_RENEWAL_LOCK_PATH = "/run/tixo-renewal.lock"
 
+# v1.11.0 P0 fix -- real production incident (IR1): Monitor and Apply were scheduled with
+# plain relative timers (OnBootSec/OnUnitActiveSec), which drift and can gradually
+# re-synchronize onto the same wall-clock minute. When that happened, `flock -n` (NON-
+# blocking: fail immediately rather than wait) meant whichever of the two lost the race
+# simply never ran -- no retry, no wait, no error loud enough to notice -- and the monitor
+# stopped collecting snapshots for approximately 42 hours before anyone caught it.
+#
+# Fix has two parts, both required:
+#  1. Bounded waiting (`flock -w {LOCK_WAIT_TIMEOUT_SECONDS}` instead of `-n`): a run that
+#     loses the race now WAITS for the lock rather than silently skipping -- the other job's
+#     typical runtime is a few seconds, so 120s is a wide, validated safety margin, never an
+#     excuse to let a run block forever. `-E {LOCK_CONFLICT_EXIT_CODE}` makes flock itself
+#     exit with a dedicated, otherwise-unused code (75, sysexits.h EX_TEMPFAIL) if the lock is
+#     STILL held after the full wait -- this is a distinct, greppable signal ("real,
+#     persistent lock contention, not a normal race") from every other exit code this
+#     project's own CLI ever returns (0 success / 1 generic error / 3 write-not-approved).
+#     `SuccessExitStatus=75` on the unit (see each ExecStart's unit template below) means
+#     systemd does NOT mark the run as a failed unit for this specific, recoverable case --
+#     it is reported distinctly (see the stale-monitor freshness guard, which is what
+#     actually notices if this keeps happening and snapshots stop advancing), never confused
+#     with a real crash.
+#  2. Fixed, staggered wall-clock scheduling (OnCalendar, not OnUnitActiveSec) so Monitor and
+#     Apply are offset from each other by DESIGN and CANNOT gradually drift back into
+#     lockstep the way two independent relative timers eventually do. The exact offsets below
+#     (Monitor at :0, Apply at :2, Hostnet at :4, each on a 5-minute cadence) are the
+#     validated baseline manually applied and confirmed working on both IR1 and IR2.
+LOCK_WAIT_TIMEOUT_SECONDS = 120
+LOCK_CONFLICT_EXIT_CODE = 75
+# TimeoutStartSec for a lock-holding unit must exceed LOCK_WAIT_TIMEOUT_SECONDS plus real
+# polling/apply work, or systemd would kill the unit before flock itself ever gives up --
+# silently turning a reported, recoverable lock-timeout into an unreported systemd-level
+# kill. 60s of headroom above the bounded wait is ample for either unit's typical runtime.
+LOCK_HOLDING_SERVICE_TIMEOUT_START_SEC = LOCK_WAIT_TIMEOUT_SECONDS + 60
+
+# Fixed-schedule minute offsets -- the validated baseline manually applied and confirmed on
+# both IR1 and IR2 (Monitor :0, Apply :2, Hostnet :4 on the default 5-minute cadence).
+# Notifier/Inventory don't share the monitor/apply lock so they have no contention risk of
+# their own, but still get a fixed, non-colliding offset for overall predictability.
+MONITOR_SCHEDULE_OFFSET_MIN = 0
+APPLY_SCHEDULE_OFFSET_MIN = 2
+HOSTNET_SCHEDULE_OFFSET_MIN = 4
+INVENTORY_SCHEDULE_OFFSET_MIN = 1
+NOTIFIER_SCHEDULE_OFFSET_MIN = 6
+
 SERVICE_UNIT_TEMPLATE = """[Unit]
 Description=Virtualizor Bandwidth Rollover monitor (read-only dry-run)
 After=network-online.target
 
 [Service]
 Type=oneshot
+# Exit {lock_exit} is flock's OWN dedicated "lock still contended after the full
+# {lock_timeout}s bounded wait" signal (see LOCK_WAIT_TIMEOUT_SECONDS/LOCK_CONFLICT_EXIT_CODE
+# in renewal_cli.py) -- distinct from a real application crash (uncaught exit 1) or this
+# unit's own normal success.
+SuccessExitStatus={lock_exit}
 Environment=PYTHONPATH={libdir}
 Environment=TIXO_RENEWAL_INSTALL_DIR={workdir}
-ExecStart=/usr/bin/flock -n {lockpath} {python} {cli} dry-run --check-notifier-watchdog
+ExecStart=/usr/bin/flock -w {lock_timeout} -E {lock_exit} {lockpath} {python} {cli} dry-run --check-notifier-watchdog
 WorkingDirectory={workdir}
+# TimeoutStartSec must exceed the bounded lock wait PLUS real polling work, or systemd would
+# kill this unit before flock itself ever gives up -- that would silently convert a
+# recoverable, reported lock contention into an unreported, systemd-level kill instead.
+TimeoutStartSec={timeout_start}
 User={user}
 """
 
 TIMER_UNIT_TEMPLATE = """[Unit]
-Description=Run the Virtualizor Bandwidth Rollover dry-run approximately every {interval}min
+Description=Run the Virtualizor Bandwidth Rollover dry-run on a fixed, staggered schedule (every {interval}min)
 
 [Timer]
-OnBootSec=2min
-OnUnitActiveSec={interval}min
+# Fixed wall-clock schedule, NOT OnBootSec/OnUnitActiveSec -- see the comment above
+# LOCK_WAIT_TIMEOUT_SECONDS for exactly why relative scheduling was a real incident, not a
+# style preference. AccuracySec=1s and RandomizedDelaySec=0 keep the offset from Apply's own
+# fixed schedule exact and permanent; without them systemd is free to fire up to its default
+# ~1-minute accuracy window early/late, which would reintroduce the same gradual-drift risk
+# this fix exists to eliminate.
+OnCalendar=*-*-* *:{monitor_offset}/{interval}:00
+AccuracySec=1s
+RandomizedDelaySec=0
 Unit=virt-renewal-monitor.service
 
 [Install]
@@ -121,30 +181,34 @@ After=network-online.target
 
 [Service]
 Type=oneshot
-# Exit 3 is cmd_apply_due's deliberate 'WRITE_APPROVED missing, refusing by design' exit --
-# declaring it here means systemd reports this run as a normal, non-failed completion
-# instead of a failed unit, so a by-design safety refusal is never visually confused with a
+# Exit 3 is cmd_apply_due's deliberate 'WRITE_APPROVED missing, refusing by design' exit;
+# exit {lock_exit} is flock's own bounded-lock-wait-expired signal (see
+# LOCK_WAIT_TIMEOUT_SECONDS/LOCK_CONFLICT_EXIT_CODE) -- declaring BOTH here means systemd
+# reports either as a normal, non-failed completion instead of a failed unit, so neither a
+# by-design safety refusal nor a recoverable lock contention is ever visually confused with a
 # genuine crash in `systemctl status`/journalctl (see cmd_apply_due's own docstring).
-SuccessExitStatus=3
+SuccessExitStatus=3 {lock_exit}
 Environment=PYTHONPATH={libdir}
 Environment=TIXO_RENEWAL_INSTALL_DIR={workdir}
-ExecStart=/usr/bin/flock -n {lockpath} {python} {cli} apply-due --node self --non-interactive
+ExecStart=/usr/bin/flock -w {lock_timeout} -E {lock_exit} {lockpath} {python} {cli} apply-due --node self --non-interactive
 WorkingDirectory={workdir}
+TimeoutStartSec={timeout_start}
 User={user}
 """
 
-# OnBootSec=4min (two minutes after the monitor's own OnBootSec=2min) is a deliberate stagger,
-# not load-bearing for correctness (the shared flock above is what actually guarantees no
-# concurrent run) -- it just reduces how often the two even CONTEND for the lock in the first
-# place. OnCalendar=daily was the original safe-by-default placeholder; approximately 5
-# minutes is what "prompt, unattended renewal after a genuine reset" actually requires, now
-# that this is a reviewed, explicitly-approved activation rather than a review-only template.
+# Fixed, staggered wall-clock schedule (OnCalendar), not OnBootSec/OnUnitActiveSec -- see the
+# long comment above LOCK_WAIT_TIMEOUT_SECONDS for the real incident this fixes. Apply is
+# offset 2 minutes after Monitor on the same cadence (validated baseline, both IR1 and IR2):
+# this stagger is a convenience that reduces how often the two even CONTEND for the lock in
+# the first place, never a substitute for the bounded `flock -w` wait above, which is what
+# actually guarantees correctness if they do collide anyway.
 RENEWAL_TIMER_UNIT_TEMPLATE = """[Unit]
-Description=Unattended renewal apply, approximately every {interval}min (writes to production once WRITE_APPROVED exists)
+Description=Unattended renewal apply, on a fixed, staggered schedule (every {interval}min; writes to production once WRITE_APPROVED exists)
 
 [Timer]
-OnBootSec=4min
-OnUnitActiveSec={interval}min
+OnCalendar=*-*-* *:{apply_offset}/{interval}:00
+AccuracySec=1s
+RandomizedDelaySec=0
 Unit=virt-renewal-apply.service
 
 [Install]
@@ -169,11 +233,16 @@ User={user}
 """
 
 NOTIFIER_TIMER_UNIT_TEMPLATE = """[Unit]
-Description=Run the Tixo Renewal readiness notifier every {interval} minutes (read-only, local data only)
+Description=Run the Tixo Renewal readiness notifier on a fixed schedule (every {interval} minutes, read-only, local data only)
 
 [Timer]
-OnBootSec=10min
-OnUnitActiveSec={interval}min
+# Fixed wall-clock schedule (not OnBootSec/OnUnitActiveSec) for the same drift reason as
+# every other timer in this project -- see LOCK_WAIT_TIMEOUT_SECONDS's comment. This unit
+# doesn't share the monitor/apply lock so it has no contention risk of its own, but a fixed
+# offset still keeps it predictably clear of the monitor/apply/hostnet cluster.
+OnCalendar=*-*-* *:{notifier_offset}/{interval}:00
+AccuracySec=1s
+RandomizedDelaySec=0
 Unit=virt-renewal-readiness-notifier.service
 
 [Install]
@@ -201,11 +270,12 @@ User={user}
 """
 
 INVENTORY_TIMER_UNIT_TEMPLATE = """[Unit]
-Description=Run the Tixo Renewal VPS inventory sync approximately every {interval}min
+Description=Run the Tixo Renewal VPS inventory sync on a fixed schedule (every {interval}min)
 
 [Timer]
-OnBootSec=3min
-OnUnitActiveSec={interval}min
+OnCalendar=*-*-* *:{inventory_offset}/{interval}:00
+AccuracySec=1s
+RandomizedDelaySec=0
 Unit=virt-renewal-inventory-sync.service
 
 [Install]
@@ -233,11 +303,14 @@ User={user}
 """
 
 HOSTNET_TIMER_UNIT_TEMPLATE = """[Unit]
-Description=Sample host network traffic counters approximately every {interval}min
+Description=Sample host network traffic counters on a fixed, staggered schedule (every {interval}min)
 
 [Timer]
-OnBootSec=2min
-OnUnitActiveSec={interval}min
+# Offset 4 (validated baseline, both IR1 and IR2): clear of Monitor's :0 and Apply's :2 on
+# the same 5-minute cadence by default -- see LOCK_WAIT_TIMEOUT_SECONDS's comment.
+OnCalendar=*-*-* *:{hostnet_offset}/{interval}:00
+AccuracySec=1s
+RandomizedDelaySec=0
 Unit=virt-renewal-hostnet-sync.service
 
 [Install]
@@ -273,11 +346,12 @@ User={user}
 """
 
 BACKUP_TIMER_UNIT_TEMPLATE = """[Unit]
-Description=Run the Tixo Renewal scheduled backup approximately every {interval}h
+Description=Run the Tixo Renewal scheduled backup on a fixed schedule (every {interval}h)
 
 [Timer]
-OnBootSec=15min
-OnUnitActiveSec={interval}h
+OnCalendar=*-*-* 00/{interval}:07:00
+AccuracySec=1s
+RandomizedDelaySec=0
 Unit=virt-renewal-backup.service
 
 [Install]
@@ -434,16 +508,24 @@ def write_systemd_units(monitor_interval_min: int = DEFAULT_MONITOR_INTERVAL_MIN
     Path(os.path.join(SYSTEMD_OUT_DIR, "virt-renewal-monitor.service")).write_text(
         SERVICE_UNIT_TEMPLATE.format(python=python_path, cli=cli_path,
                                       workdir=os.path.abspath(WORKSPACE_ROOT), user=user,
-                                      libdir=lib_dir, lockpath=TIXO_RENEWAL_LOCK_PATH))
+                                      libdir=lib_dir, lockpath=TIXO_RENEWAL_LOCK_PATH,
+                                      lock_timeout=LOCK_WAIT_TIMEOUT_SECONDS,
+                                      lock_exit=LOCK_CONFLICT_EXIT_CODE,
+                                      timeout_start=LOCK_HOLDING_SERVICE_TIMEOUT_START_SEC))
     Path(os.path.join(SYSTEMD_OUT_DIR, "virt-renewal-monitor.timer")).write_text(
-        TIMER_UNIT_TEMPLATE.format(interval=monitor_interval_min))
+        TIMER_UNIT_TEMPLATE.format(interval=monitor_interval_min,
+                                    monitor_offset=MONITOR_SCHEDULE_OFFSET_MIN))
 
     Path(os.path.join(SYSTEMD_OUT_DIR, "virt-renewal-apply.service")).write_text(
         RENEWAL_SERVICE_UNIT_TEMPLATE.format(python=python_path, cli=cli_path,
                                               workdir=os.path.abspath(WORKSPACE_ROOT), user=user,
-                                              libdir=lib_dir, lockpath=TIXO_RENEWAL_LOCK_PATH))
+                                              libdir=lib_dir, lockpath=TIXO_RENEWAL_LOCK_PATH,
+                                              lock_timeout=LOCK_WAIT_TIMEOUT_SECONDS,
+                                              lock_exit=LOCK_CONFLICT_EXIT_CODE,
+                                              timeout_start=LOCK_HOLDING_SERVICE_TIMEOUT_START_SEC))
     Path(os.path.join(SYSTEMD_OUT_DIR, "virt-renewal-apply.timer")).write_text(
-        RENEWAL_TIMER_UNIT_TEMPLATE.format(interval=apply_interval_min))
+        RENEWAL_TIMER_UNIT_TEMPLATE.format(interval=apply_interval_min,
+                                             apply_offset=APPLY_SCHEDULE_OFFSET_MIN))
 
     first_node = nodes_mod.load_nodes(_node_config_path())[0]
     Path(os.path.join(SYSTEMD_OUT_DIR, "virt-renewal-readiness-notifier.service")).write_text(
@@ -451,21 +533,24 @@ def write_systemd_units(monitor_interval_min: int = DEFAULT_MONITOR_INTERVAL_MIN
                                                user=user, libdir=lib_dir, node_id=first_node.node_id,
                                                db_filename=first_node.db_filename))
     Path(os.path.join(SYSTEMD_OUT_DIR, "virt-renewal-readiness-notifier.timer")).write_text(
-        NOTIFIER_TIMER_UNIT_TEMPLATE.format(interval=notifier_interval_min))
+        NOTIFIER_TIMER_UNIT_TEMPLATE.format(interval=notifier_interval_min,
+                                              notifier_offset=NOTIFIER_SCHEDULE_OFFSET_MIN % notifier_interval_min))
 
     Path(os.path.join(SYSTEMD_OUT_DIR, "virt-renewal-inventory-sync.service")).write_text(
         INVENTORY_SERVICE_UNIT_TEMPLATE.format(python=python_path, cli=cli_path,
                                                 workdir=os.path.abspath(WORKSPACE_ROOT), user=user,
                                                 libdir=lib_dir, node_id=first_node.node_id))
     Path(os.path.join(SYSTEMD_OUT_DIR, "virt-renewal-inventory-sync.timer")).write_text(
-        INVENTORY_TIMER_UNIT_TEMPLATE.format(interval=inventory_interval_min))
+        INVENTORY_TIMER_UNIT_TEMPLATE.format(interval=inventory_interval_min,
+                                               inventory_offset=INVENTORY_SCHEDULE_OFFSET_MIN % inventory_interval_min))
 
     Path(os.path.join(SYSTEMD_OUT_DIR, "virt-renewal-hostnet-sync.service")).write_text(
         HOSTNET_SERVICE_UNIT_TEMPLATE.format(python=python_path, cli=cli_path,
                                               workdir=os.path.abspath(WORKSPACE_ROOT), user=user,
                                               libdir=lib_dir))
     Path(os.path.join(SYSTEMD_OUT_DIR, "virt-renewal-hostnet-sync.timer")).write_text(
-        HOSTNET_TIMER_UNIT_TEMPLATE.format(interval=hostnet_interval_min))
+        HOSTNET_TIMER_UNIT_TEMPLATE.format(interval=hostnet_interval_min,
+                                             hostnet_offset=HOSTNET_SCHEDULE_OFFSET_MIN % hostnet_interval_min))
 
     # No .timer counterpart -- see TELEGRAM_BOT_SERVICE_UNIT_TEMPLATE's docstring-comment:
     # this is a persistent long-poll process, not a periodic task.
