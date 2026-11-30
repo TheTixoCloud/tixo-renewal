@@ -1467,7 +1467,7 @@ def test_cmd_install_generates_backup_systemd_unit_as_oneshot_timer_pair(cli_env
     assert "Type=oneshot" in content
     assert "backup-scheduled-run" in content
     timer_content = Path(timer_path).read_text()
-    assert "OnCalendar=*-*-* 00/24:07:00" in timer_content
+    assert "OnCalendar=*-*-* 00:07:00" in timer_content
 
 
 def test_write_backup_systemd_unit_custom_interval_does_not_touch_other_units(cli_env):
@@ -1482,7 +1482,7 @@ def test_write_backup_systemd_unit_custom_interval_does_not_touch_other_units(cl
     assert "OnCalendar=*-*-* *:0/99:00" in monitor_content
     timer_content = Path(os.path.join(renewal_cli.SYSTEMD_OUT_DIR,
                                         "virt-renewal-backup.timer")).read_text()
-    assert "OnCalendar=*-*-* 00/6:07:00" in timer_content
+    assert "OnCalendar=*-*-* 0/6:07:00" in timer_content
 
 
 def test_uninstall_removes_backup_unit_files(cli_env):
@@ -2484,3 +2484,43 @@ def test_apply_due_still_honors_durable_backlog_even_while_monitor_data_is_curre
     op = conn.execute("SELECT status FROM operations WHERE vpsid=78").fetchone()
     conn.close()
     assert op is not None and op[0] == "APPLIED"  # backlog evidence honored despite stale monitor
+
+
+# ---------- v1.11.0: real systemd-analyze verify against every generated unit --------------
+# Real bug caught during v1.11.0 acceptance: OnCalendar=*-*-* 00/24:07:00 (the backup timer's
+# original stepped-hour expression for the 24h default) is REJECTED by systemd outright --
+# `00/24` is out of the valid 0-23 hour range for a stepped value. Nothing in this project's
+# unit tests exercised the real systemd parser, so this shipped undetected until caught here.
+
+def test_every_generated_timer_and_service_passes_real_systemd_analyze_verify(cli_env):
+    import shutil
+    import subprocess
+    if shutil.which("systemd-analyze") is None:
+        pytest.skip("systemd-analyze not available in this environment")
+    renewal_cli.cmd_install(argparse_namespace())
+    renewal_cli.write_backup_systemd_unit(interval_hours=24)
+    unit_files = [f for f in os.listdir(renewal_cli.SYSTEMD_OUT_DIR)
+                  if f.endswith(".service") or f.endswith(".timer")]
+    assert len(unit_files) >= 10  # sanity: every unit this install generates was actually found
+    failures = []
+    for name in unit_files:
+        path = os.path.join(renewal_cli.SYSTEMD_OUT_DIR, name)
+        result = subprocess.run(["systemd-analyze", "verify", path],
+                                 capture_output=True, text=True)
+        # systemd-analyze verify's stderr includes unrelated pre-existing host noise (other
+        # real services on this box) -- only fail on lines that mention THIS unit's own file.
+        own_lines = [l for l in result.stderr.splitlines() if name in l]
+        if own_lines:
+            failures.append((name, own_lines))
+    assert failures == [], f"systemd rejected generated unit(s): {failures}"
+
+
+def test_backup_oncalendar_expression_never_uses_an_out_of_range_hour_step(cli_env):
+    """Falsifiable directly against the real bug: a 24h (or any multiple-of-24h) interval
+    must use the fixed daily form, never a stepped HH/N expression with N>=24."""
+    for hours in (24, 48, 72):
+        expr = renewal_cli._backup_oncalendar_expression(hours)
+        assert "/" not in expr.split()[1], f"hours={hours} produced an invalid stepped form: {expr}"
+    for hours in (1, 6, 12, 23):
+        expr = renewal_cli._backup_oncalendar_expression(hours)
+        assert f"0/{hours}:" in expr

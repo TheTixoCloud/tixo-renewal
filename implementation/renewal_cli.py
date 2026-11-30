@@ -349,7 +349,7 @@ BACKUP_TIMER_UNIT_TEMPLATE = """[Unit]
 Description=Run the Tixo Renewal scheduled backup on a fixed schedule (every {interval}h)
 
 [Timer]
-OnCalendar=*-*-* 00/{interval}:07:00
+OnCalendar={oncalendar}
 AccuracySec=1s
 RandomizedDelaySec=0
 Unit=virt-renewal-backup.service
@@ -359,6 +359,18 @@ WantedBy=timers.target
 """
 
 DEFAULT_BACKUP_INTERVAL_HOURS = 24
+
+
+def _backup_oncalendar_expression(interval_hours: int) -> str:
+    """systemd calendar hour-field stepped values (HH/N) are only valid within the 0-23
+    range of a single day -- `00/24:07:00` is REJECTED by systemd ('Invalid argument';
+    confirmed via `systemd-analyze verify` against the real generated unit during v1.11.0
+    acceptance testing, a genuine bug caught before release, not a hypothetical). A 24-hour
+    (or longer -- every N*24h) interval is simply "once a day at a fixed time," expressed
+    with no division at all; only an interval STRICTLY UNDER 24h uses the stepped form."""
+    if interval_hours % 24 == 0:
+        return "*-*-* 00:07:00"
+    return f"*-*-* 0/{interval_hours}:07:00"
 
 
 def write_backup_systemd_unit(interval_hours: int = DEFAULT_BACKUP_INTERVAL_HOURS) -> None:
@@ -376,7 +388,8 @@ def write_backup_systemd_unit(interval_hours: int = DEFAULT_BACKUP_INTERVAL_HOUR
                                               workdir=os.path.abspath(WORKSPACE_ROOT),
                                               user=user, libdir=lib_dir))
     Path(os.path.join(SYSTEMD_OUT_DIR, "virt-renewal-backup.timer")).write_text(
-        BACKUP_TIMER_UNIT_TEMPLATE.format(interval=interval_hours))
+        BACKUP_TIMER_UNIT_TEMPLATE.format(interval=interval_hours,
+                                            oncalendar=_backup_oncalendar_expression(interval_hours)))
 
 # UNLIKE every other unit above, this is Type=simple/Restart=always, not a timer-triggered
 # oneshot -- it holds a persistent long-poll connection to Telegram (see
