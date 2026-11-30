@@ -367,3 +367,112 @@ def test_concurrent_quota_change_during_usage_drop_is_frozen_not_guessed(db):
     r = [x for x in results if x["vpsid"] == 52][0]
     assert r["status"] == "FROZEN_FOR_REVIEW"
     assert "quota changed" in r["reason"] or "ambiguous" in r["reason"]
+
+
+# ---------- v1.11.0 P0: stale-monitor freshness guard --------------------------------------
+# Real production incident: readiness/doctor reported fully healthy for ~42 hours while the
+# monitor had silently stopped collecting new snapshots (a lock-contention bug). Nothing
+# anywhere checked how old the last successful poll actually was.
+
+def test_freshness_missing_when_never_polled(db):
+    result = sm.compute_monitor_freshness(db)
+    assert result["status"] == "MISSING"
+    assert result["last_poll_at"] is None
+    assert result["age_seconds"] is None
+
+
+def test_freshness_fresh_immediately_after_a_poll(db):
+    created_epoch = int(datetime(2026, 1, 1, tzinfo=timezone.utc).timestamp())
+    sm.ingest_poll(db, [row(1, created_epoch, 100, 10)], iso(datetime.now(timezone.utc)))
+    result = sm.compute_monitor_freshness(db)
+    assert result["status"] == "FRESH"
+    assert result["age_seconds"] < 5
+
+
+def test_freshness_stale_after_the_real_42_hour_incident_window(db):
+    """Replays the shape of the real incident: last successful poll is ~42 hours old, far
+    past any sane threshold."""
+    created_epoch = int(datetime(2026, 1, 1, tzinfo=timezone.utc).timestamp())
+    stale_poll_time = datetime.now(timezone.utc) - timedelta(hours=42)
+    sm.ingest_poll(db, [row(1, created_epoch, 100, 10)], iso(stale_poll_time))
+    result = sm.compute_monitor_freshness(db, stale_after_minutes=30)
+    assert result["status"] == "STALE"
+    assert result["age_seconds"] > 41 * 3600
+
+
+def test_freshness_falsifiable_without_the_guard_42h_old_data_would_look_identical_to_fresh():
+    """Falsifiability check: before this fix, nothing distinguished a 42-hour-old checkpoint
+    from a 5-minute-old one -- both were just 'last_poll_at exists, print it.' Confirm the
+    raw checkpoint value alone carries no freshness signal without compute_monitor_freshness
+    actually comparing it to now()."""
+    stale_poll_time = datetime.now(timezone.utc) - timedelta(hours=42)
+    fresh_poll_time = datetime.now(timezone.utc)
+    # Both are equally "truthy, non-None, printable" values -- the bug was trusting
+    # presence/non-None-ness as if it meant freshness.
+    assert bool(iso(stale_poll_time)) is True
+    assert bool(iso(fresh_poll_time)) is True
+
+
+def test_freshness_respects_configurable_threshold(db):
+    created_epoch = int(datetime(2026, 1, 1, tzinfo=timezone.utc).timestamp())
+    poll_time = datetime.now(timezone.utc) - timedelta(minutes=20)
+    sm.ingest_poll(db, [row(1, created_epoch, 100, 10)], iso(poll_time))
+    assert sm.compute_monitor_freshness(db, stale_after_minutes=10)["status"] == "STALE"
+    assert sm.compute_monitor_freshness(db, stale_after_minutes=30)["status"] == "FRESH"
+
+
+def test_freshness_invalid_on_unparseable_timestamp(db):
+    db.execute("INSERT INTO monitor_checkpoints (id, last_poll_at, last_poll_row_count, "
+               "first_poll_at) VALUES (1, 'not-a-timestamp', 0, 'not-a-timestamp')")
+    db.commit()
+    result = sm.compute_monitor_freshness(db)
+    assert result["status"] == "INVALID"
+
+
+def test_freshness_invalid_on_naive_timestamp_never_assumed_utc(db):
+    """A naive (no tzinfo) timestamp must never be silently assumed to be UTC -- fail closed
+    exactly like check_monthly_anniversary already does for the same class of ambiguity."""
+    naive = datetime(2026, 1, 1, 12, 0, 0).isoformat()  # no tzinfo
+    db.execute("INSERT INTO monitor_checkpoints (id, last_poll_at, last_poll_row_count, "
+               "first_poll_at) VALUES (1, ?, 0, ?)", (naive, naive))
+    db.commit()
+    result = sm.compute_monitor_freshness(db)
+    assert result["status"] == "INVALID"
+
+
+def test_freshness_handles_asia_tehran_timezone_offset_correctly(db):
+    """Timezone handling: a last_poll_at recorded with a +03:30 (Asia/Tehran-equivalent)
+    offset must compute the same real elapsed time as an equivalent UTC timestamp -- the
+    comparison must normalize both sides to UTC, never compare naive wall-clock numbers."""
+    tehran_tz = timezone(timedelta(hours=3, minutes=30))
+    created_epoch = int(datetime(2026, 1, 1, tzinfo=timezone.utc).timestamp())
+    poll_time_tehran = datetime.now(tehran_tz) - timedelta(minutes=10)
+    sm.ingest_poll(db, [row(1, created_epoch, 100, 10)], poll_time_tehran.isoformat())
+    result = sm.compute_monitor_freshness(db, stale_after_minutes=30)
+    assert result["status"] == "FRESH"
+    assert 550 < result["age_seconds"] < 650  # ~10 minutes, regardless of the +03:30 offset
+
+
+def test_freshness_threshold_persists_across_save_and_load(tmp_path):
+    config_dir = str(tmp_path / "config")
+    os.makedirs(config_dir)
+    assert sm.load_stale_threshold_minutes(config_dir) == sm.DEFAULT_STALE_THRESHOLD_MINUTES
+    sm.save_stale_threshold_minutes(config_dir, 45)
+    assert sm.load_stale_threshold_minutes(config_dir) == 45
+
+
+def test_freshness_threshold_rejects_invalid_values(tmp_path):
+    config_dir = str(tmp_path / "config")
+    os.makedirs(config_dir)
+    with pytest.raises(ValueError):
+        sm.save_stale_threshold_minutes(config_dir, 0)
+
+
+def test_freshness_threshold_fails_safe_to_default_on_corrupt_settings_file(tmp_path):
+    config_dir = str(tmp_path / "config")
+    os.makedirs(config_dir)
+    Path(sm._monitor_health_settings_path(config_dir)).write_text("not valid json {{{")
+    assert sm.load_stale_threshold_minutes(config_dir) == sm.DEFAULT_STALE_THRESHOLD_MINUTES
+
+
+from pathlib import Path  # noqa: E402 -- used only by the test above

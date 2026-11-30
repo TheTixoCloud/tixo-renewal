@@ -813,3 +813,37 @@ def test_cmd_disable_readiness_notifier_creates_marker_and_cmd_enable_removes_it
     rc2 = renewal_cli.cmd_enable_readiness_notifier(argparse_namespace())
     assert rc2 == 0
     assert not os.path.exists(marker)
+
+
+# ---------- v1.11.0 P0: health_check surfaces monitor staleness as a real problem ----------
+
+def test_health_check_flags_stale_monitor_data_as_a_problem(cli_env):
+    """Real production incident: doctor/readiness reported fully healthy for ~42 hours while
+    the monitor had silently stopped polling. health_check must now treat genuinely stale
+    monitor data as a problem (result['ok'] = False), not something only a raw timestamp
+    column could reveal to someone doing their own math."""
+    import shadow_monitor as sm
+    from datetime import datetime, timedelta, timezone
+    renewal_cli.cmd_install(argparse_namespace())
+    node = renewal_cli.nodes_mod.load_nodes(renewal_cli._node_config_path())[0]
+    conn = sm.open_db(node.db_path(cli_env["state_dir"]))
+    stale_time = (datetime.now(timezone.utc) - timedelta(hours=42)).isoformat()
+    conn.execute("INSERT INTO monitor_checkpoints (id, last_poll_at, last_poll_row_count, "
+                 "first_poll_at) VALUES (1, ?, 5, ?)", (stale_time, stale_time))
+    conn.commit()
+    conn.close()
+
+    result = installer.health_check(cli_env["config_dir"], cli_env["state_dir"])
+    assert result["ok"] is False
+    assert any("STALE" in p for p in result["problems"])
+    assert result["monitor_freshness"][node.node_id]["status"] == "STALE"
+
+
+def test_health_check_missing_monitor_data_is_not_a_problem_for_a_fresh_install(cli_env):
+    """A brand-new install that has never polled yet is not unhealthy, just not started --
+    same convention health_check already uses for 'no backups exist yet'."""
+    renewal_cli.cmd_install(argparse_namespace())
+    result = installer.health_check(cli_env["config_dir"], cli_env["state_dir"])
+    node = renewal_cli.nodes_mod.load_nodes(renewal_cli._node_config_path())[0]
+    assert result["monitor_freshness"][node.node_id]["status"] == "MISSING"
+    assert result["ok"] is True

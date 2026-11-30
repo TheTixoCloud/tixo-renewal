@@ -747,6 +747,54 @@ def health_check(config_dir: str, state_dir: str, check_systemd: bool = False) -
     # visibility into it without needing to know to look.
     report["legacy_bandwidth_automation"] = detect_legacy_bandwidth_automation()
 
+    # v1.11.0 P0 fix -- real production incident (IR1): readiness/doctor could report fully
+    # healthy for ~42 hours while the monitor had silently stopped collecting new snapshots
+    # (a lock-contention bug -- see renewal_cli.LOCK_WAIT_TIMEOUT_SECONDS's comment). Every
+    # check above this point is a CONFIGURATION/SERVICE check (files load, timers enabled);
+    # none of them asks whether the actual monitoring DATA is still advancing. This closes
+    # that gap by opening each configured node's own ledger (read-only) and checking how old
+    # its last successful poll really is -- STALE or MISSING is always reported as a problem
+    # (report['ok'] = False), never silently folded into an otherwise-green report.
+    try:
+        import shadow_monitor as sm
+        import nodes as nodes_mod
+        stale_after_minutes = sm.load_stale_threshold_minutes(config_dir)
+        freshness_by_node = {}
+        for node in nodes_mod.load_nodes(os.path.join(config_dir, "nodes.json")):
+            db_path = node.db_path(state_dir)
+            if not os.path.exists(db_path):
+                freshness_by_node[node.node_id] = {
+                    "status": "MISSING", "last_poll_at": None, "age_seconds": None,
+                    "stale_after_minutes": stale_after_minutes}
+                continue
+            conn = sm.open_db(db_path)
+            try:
+                freshness_by_node[node.node_id] = sm.compute_monitor_freshness(
+                    conn, stale_after_minutes=stale_after_minutes)
+            finally:
+                conn.close()
+        report["monitor_freshness"] = freshness_by_node
+        for node_id, freshness in freshness_by_node.items():
+            if freshness["status"] == "STALE":
+                report["ok"] = False
+                age_minutes = round(freshness["age_seconds"] / 60, 1)
+                report["problems"].append(
+                    f"monitor data for node={node_id} is STALE: last successful poll was "
+                    f"{age_minutes} minute(s) ago, exceeding the {stale_after_minutes}-minute "
+                    f"threshold -- readiness/auto-renewal evidence for this node cannot be "
+                    f"trusted as current")
+            elif freshness["status"] == "INVALID":
+                report["ok"] = False
+                report["problems"].append(
+                    f"monitor data for node={node_id} has an unparseable last_poll_at "
+                    f"({freshness['last_poll_at']!r}) -- treated as untrustworthy, not fresh")
+            # MISSING is NOT appended as a problem here: a brand-new install that has never
+            # polled yet is not unhealthy, just not started -- the same convention
+            # health_check already uses elsewhere (e.g. "no backups exist yet" is a notice,
+            # not a problem). cmd_doctor's own report still surfaces it distinctly.
+    except Exception as e:
+        report["problems"].append(f"monitor freshness check could not run: {e}")
+
     if check_systemd and shutil.which("systemctl"):
         import service_activation as sa
         write_approved = os.path.exists(os.path.join(config_dir, "WRITE_APPROVED"))

@@ -538,6 +538,86 @@ def next_anniversary_report(conn: sqlite3.Connection) -> list[dict]:
     return out
 
 
+# v1.11.0 P0 fix -- real production incident (IR1): a lock-contention bug (see
+# renewal_cli.LOCK_WAIT_TIMEOUT_SECONDS's comment) silently stopped the monitor from
+# collecting new snapshots for approximately 42 hours, yet nothing anywhere actually checked
+# HOW OLD the last successful poll was -- `doctor`/readiness reported healthy the entire
+# time because every check it ran (config loads, systemd enabled/active, credentials stored)
+# was still true; none of them asks "but when did data last actually change?" This is the
+# dedicated freshness guard that closes that gap. Default threshold is a generous multiple
+# of the default 5-minute monitor cadence (not a hair-trigger on ordinary single-cycle
+# jitter), but is always configurable -- see load_stale_threshold_minutes/
+# save_stale_threshold_minutes below.
+DEFAULT_STALE_THRESHOLD_MINUTES = 30
+MONITOR_HEALTH_SETTINGS_FILENAME = "monitor-health-settings.json"
+
+
+def _monitor_health_settings_path(config_dir: str) -> str:
+    return os.path.join(config_dir, MONITOR_HEALTH_SETTINGS_FILENAME)
+
+
+def load_stale_threshold_minutes(config_dir: str) -> int:
+    """Returns the configured staleness threshold, or DEFAULT_STALE_THRESHOLD_MINUTES if
+    never configured or the settings file is missing/corrupt -- fails safe to the
+    conservative default rather than ever silently disabling the guard."""
+    path = _monitor_health_settings_path(config_dir)
+    if not os.path.exists(path):
+        return DEFAULT_STALE_THRESHOLD_MINUTES
+    try:
+        import json
+        data = json.loads(Path(path).read_text())
+        value = int(data.get("stale_threshold_minutes", DEFAULT_STALE_THRESHOLD_MINUTES))
+        if value < 1:
+            return DEFAULT_STALE_THRESHOLD_MINUTES
+        return value
+    except (ValueError, OSError, TypeError):
+        return DEFAULT_STALE_THRESHOLD_MINUTES
+
+
+def save_stale_threshold_minutes(config_dir: str, minutes: int) -> None:
+    minutes = int(minutes)
+    if minutes < 1:
+        raise ValueError(f"stale_threshold_minutes must be >= 1, got {minutes}")
+    import json
+    path = _monitor_health_settings_path(config_dir)
+    Path(path).parent.mkdir(parents=True, exist_ok=True)
+    tmp = path + ".tmp"
+    Path(tmp).write_text(json.dumps({"stale_threshold_minutes": minutes}, indent=2) + "\n")
+    os.replace(tmp, path)
+
+
+def compute_monitor_freshness(conn: sqlite3.Connection, now: datetime = None,
+                                stale_after_minutes: int = DEFAULT_STALE_THRESHOLD_MINUTES) -> dict:
+    """Read-only. Returns {"status": "FRESH"|"STALE"|"MISSING"|"INVALID",
+    "last_poll_at": str|None, "age_seconds": float|None, "stale_after_minutes": int}.
+
+    - MISSING: no monitor_checkpoints row at all (e.g. a fresh install that has never
+      polled, or a database that was restored to a point before the first poll).
+    - INVALID: a last_poll_at value exists but could not be parsed as an aware timestamp --
+      treated as unsafe to trust, never silently assumed fresh.
+    - STALE: successfully parsed, but older than `stale_after_minutes`.
+    - FRESH: successfully parsed and within the threshold.
+
+    Never raises -- a freshness check that itself crashes must never be mistaken for 'ok'
+    by a caller that forgets to wrap it; MISSING/INVALID already cover every failure path."""
+    now = now or datetime.now(timezone.utc)
+    row = conn.execute("SELECT last_poll_at FROM monitor_checkpoints WHERE id=1").fetchone()
+    if row is None or row[0] is None:
+        return {"status": "MISSING", "last_poll_at": None, "age_seconds": None,
+                "stale_after_minutes": stale_after_minutes}
+    try:
+        last_poll_dt = datetime.fromisoformat(row[0])
+        if last_poll_dt.tzinfo is None:
+            raise ValueError("naive timestamp -- never trusted as if it were UTC")
+    except ValueError:
+        return {"status": "INVALID", "last_poll_at": row[0], "age_seconds": None,
+                "stale_after_minutes": stale_after_minutes}
+    age_seconds = (now.astimezone(timezone.utc) - last_poll_dt.astimezone(timezone.utc)).total_seconds()
+    status = "STALE" if age_seconds > stale_after_minutes * 60 else "FRESH"
+    return {"status": status, "last_poll_at": row[0], "age_seconds": age_seconds,
+            "stale_after_minutes": stale_after_minutes}
+
+
 def print_report(conn: sqlite3.Connection, detections: list[dict]):
     print("=== Shadow monitor report (local-only, production never modified) ===")
     checkpoint = conn.execute("SELECT last_poll_at, last_poll_row_count FROM monitor_checkpoints WHERE id=1").fetchone()

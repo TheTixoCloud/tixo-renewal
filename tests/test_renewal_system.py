@@ -2375,3 +2375,112 @@ def test_monitor_and_apply_cannot_run_concurrently_against_the_real_shared_lock(
         end_pid = lines[i + 1].split()[1]
         assert lines[i].startswith("START") and lines[i + 1].startswith("END")
         assert start_pid == end_pid
+
+
+# ---------- v1.11.0 P0: apply-due never computes a NEW live baseline from stale monitor data ----
+
+def test_apply_due_skips_live_baseline_when_monitor_data_is_stale(cli_env, monkeypatch, capsys):
+    """Real production risk this guards against: if monitoring has silently stalled, the
+    LIVE 2-snapshot baseline (_renewal_baseline_for_vpsid) would compute from whatever old
+    snapshots happen to exist, with no regard for their age -- an unsafe automatic write
+    based on stale evidence. This test inserts a reset-shaped snapshot pair DIRECTLY (via
+    sm.ingest_poll, bypassing cmd_dry_run's detection step so NO durable backlog entry is
+    created -- this is deliberately testing the LIVE-baseline path, not the backlog path),
+    then manually ages monitor_checkpoints.last_poll_at past the staleness threshold, and
+    confirms apply-due refuses to act on it."""
+    renewal_cli.cmd_install(argparse_namespace())
+    open(renewal_cli.WRITE_APPROVAL_MARKER, "w").write("approved")
+    import credentials as creds_mod
+    creds_path = creds_mod.default_credentials_path(renewal_cli.CONFIG_DIR, "test-node")
+    creds_mod.store_credentials(creds_path, "https://example.invalid", "k", "p")
+
+    policy_path = renewal_cli._policy_config_path()
+    data = json.loads(open(policy_path).read())
+    data["global_defaults"]["auto_renewal_enabled"] = True
+    open(policy_path, "w").write(json.dumps(data))
+
+    import shadow_monitor as sm_mod
+    created_epoch = int(datetime(2026, 9, 15, 10, 0, tzinfo=timezone.utc).timestamp())
+    db_path = os.path.join(renewal_cli.STATE_DIR, "test-node.sqlite3")
+    conn = sm_mod.open_db(db_path)
+    sm_mod.ingest_poll(conn, [{"vpsid": 77, "created_epoch": created_epoch,
+                                "quota_gb": Decimal("1000"), "used_gb": Decimal("900")}],
+                        datetime(2026, 10, 15, 9, 31, tzinfo=timezone.utc).isoformat())
+    sm_mod.ingest_poll(conn, [{"vpsid": 77, "created_epoch": created_epoch,
+                                "quota_gb": Decimal("1000"), "used_gb": Decimal("1")}],
+                        datetime(2026, 10, 15, 10, 1, tzinfo=timezone.utc).isoformat())
+    # Age the checkpoint far past any sane threshold -- simulates the real 42-hour incident.
+    stale_time = (datetime.now(timezone.utc) - timedelta(hours=42)).isoformat()
+    conn.execute("UPDATE monitor_checkpoints SET last_poll_at=? WHERE id=1", (stale_time,))
+    conn.commit()
+    assert conn.execute("SELECT COUNT(*) FROM renewal_checkpoints").fetchone()[0] == 0  # no backlog
+    conn.close()
+
+    import writer as writer_mod, time as time_mod
+    monkeypatch.setattr(writer_mod, "call_managevps_api", lambda *a, **k: {"raw": "ok"})
+    monkeypatch.setattr(time_mod, "sleep", lambda s: None)
+
+    rc = renewal_cli.cmd_apply_due(argparse_namespace(node="test-node", non_interactive=True))
+    out = capsys.readouterr().out
+    assert "STALE" in out
+    assert rc == 0
+
+    conn = sqlite3.connect(db_path)
+    op = conn.execute("SELECT status FROM operations WHERE vpsid=77").fetchone()
+    conn.close()
+    assert op is None  # no write happened -- the stale live baseline was never acted on
+
+
+def test_apply_due_still_honors_durable_backlog_even_while_monitor_data_is_currently_stale(
+        cli_env, monkeypatch):
+    """The OTHER half of the same fix: a renewal already detected and persisted to the
+    durable backlog WHILE monitoring was fresh must still be applied even if monitoring has
+    since gone stale -- 'preserve pending renewal evidence during temporary monitoring
+    failures' is an explicit requirement, never a reason to also block already-good
+    evidence."""
+    renewal_cli.cmd_install(argparse_namespace())
+    open(renewal_cli.WRITE_APPROVAL_MARKER, "w").write("approved")
+    import credentials as creds_mod
+    creds_path = creds_mod.default_credentials_path(renewal_cli.CONFIG_DIR, "test-node")
+    creds_mod.store_credentials(creds_path, "https://example.invalid", "k", "p")
+
+    policy_path = renewal_cli._policy_config_path()
+    data = json.loads(open(policy_path).read())
+    data["global_defaults"]["auto_renewal_enabled"] = True
+    open(policy_path, "w").write(json.dumps(data))
+
+    created_epoch = int(datetime(2026, 9, 15, 10, 0, tzinfo=timezone.utc).timestamp())
+    monkeypatch.setattr(renewal_cli.sm, "utcnow_iso",
+                         lambda: datetime(2026, 10, 15, 9, 31, tzinfo=timezone.utc).isoformat())
+    monkeypatch.setattr(renewal_cli.sm, "fetch_live_rows", lambda ssh_cmd=None: [
+        {"vpsid": 78, "created_epoch": created_epoch, "quota_gb": Decimal("1000"), "used_gb": Decimal("900")}])
+    renewal_cli.cmd_dry_run(argparse_namespace())
+    monkeypatch.setattr(renewal_cli.sm, "utcnow_iso",
+                         lambda: datetime(2026, 10, 15, 10, 1, tzinfo=timezone.utc).isoformat())
+    monkeypatch.setattr(renewal_cli.sm, "fetch_live_rows", lambda ssh_cmd=None: [
+        {"vpsid": 78, "created_epoch": created_epoch, "quota_gb": Decimal("1000"), "used_gb": Decimal("1")}])
+    renewal_cli.cmd_dry_run(argparse_namespace())  # this persists a durable backlog entry
+
+    db_path = os.path.join(renewal_cli.STATE_DIR, "test-node.sqlite3")
+    conn = sqlite3.connect(db_path)
+    assert conn.execute("SELECT COUNT(*) FROM renewal_checkpoints WHERE status='FLAGGED'").fetchone()[0] == 1
+    # Now simulate monitoring having since gone stale (the lock-contention incident) --
+    # this must NOT prevent the already-detected backlog entry above from being applied.
+    stale_time = (datetime.now(timezone.utc) - timedelta(hours=42)).isoformat()
+    conn.execute("UPDATE monitor_checkpoints SET last_poll_at=?", (stale_time,))
+    conn.commit()
+    conn.close()
+
+    import writer as writer_mod, time as time_mod
+    monkeypatch.setattr(writer_mod, "call_managevps_api", lambda *a, **k: {"raw": "ok"})
+    monkeypatch.setattr(time_mod, "sleep", lambda s: None)
+    reads = iter([Decimal("1"), Decimal("100"), Decimal("100")])
+    import local_source as ls
+    monkeypatch.setattr(ls, "fetch_single_vps_quota", lambda vpsid: next(reads))
+
+    rc = renewal_cli.cmd_apply_due(argparse_namespace(node="test-node", non_interactive=True))
+    assert rc == 0
+    conn = sqlite3.connect(db_path)
+    op = conn.execute("SELECT status FROM operations WHERE vpsid=78").fetchone()
+    conn.close()
+    assert op is not None and op[0] == "APPLIED"  # backlog evidence honored despite stale monitor

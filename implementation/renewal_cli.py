@@ -812,7 +812,22 @@ def cmd_status(args):
         checkpoint = conn.execute(
             "SELECT last_poll_at, last_poll_row_count FROM monitor_checkpoints WHERE id=1"
         ).fetchone()
-        print(f"  Last poll: {checkpoint[0] if checkpoint else 'never'}")
+        # v1.11.0 P0 fix: report freshness explicitly, not just the raw timestamp -- the real
+        # incident this guards against is exactly "the timestamp was printed but nobody
+        # noticed it had stopped advancing for 42 hours." STALE/INVALID are called out loudly
+        # here, never buried in a column an operator has to do their own math on.
+        stale_minutes = sm.load_stale_threshold_minutes(CONFIG_DIR)
+        freshness = sm.compute_monitor_freshness(conn, stale_after_minutes=stale_minutes)
+        if freshness["status"] == "FRESH":
+            print(f"  Last poll: {checkpoint[0] if checkpoint else 'never'} (FRESH)")
+        elif freshness["status"] == "MISSING":
+            print(f"  Last poll: never")
+        else:
+            age_desc = (f"{round(freshness['age_seconds'] / 60, 1)} min ago"
+                        if freshness["age_seconds"] is not None else "unparseable")
+            print(f"  Last poll: {checkpoint[0] if checkpoint else 'never'} "
+                  f"-- !! {freshness['status']} !! ({age_desc}, threshold={stale_minutes}min) "
+                  f"-- monitoring evidence for this node cannot be trusted as current")
         print(f"  Identities tracked: {conn.execute('SELECT COUNT(*) FROM identities').fetchone()[0]}")
         print(f"  Identity conflicts: {conn.execute('SELECT COUNT(*) FROM identity_conflicts').fetchone()[0]}")
         print(f"  Renewal periods on record: {conn.execute('SELECT COUNT(*) FROM renewal_checkpoints').fetchone()[0]}")
@@ -1343,6 +1358,23 @@ def cmd_doctor(args):
     for p in health["problems"]:
         print(f"  ! {p}")
         problems.append(p)
+
+    print("\n== Monitor freshness ==")
+    freshness_by_node = health.get("monitor_freshness", {})
+    if not freshness_by_node:
+        print("  (unavailable)")
+    for node_id, freshness in freshness_by_node.items():
+        if freshness["status"] == "FRESH":
+            age_desc = f"{round(freshness['age_seconds'] / 60, 1)} min ago"
+            print(f"  {node_id}: FRESH (last poll {age_desc}, threshold="
+                  f"{freshness['stale_after_minutes']}min)")
+        elif freshness["status"] == "MISSING":
+            print(f"  {node_id}: MISSING (never polled yet)")
+        else:
+            age_desc = (f"{round(freshness['age_seconds'] / 60, 1)} min ago"
+                        if freshness["age_seconds"] is not None else "unparseable")
+            print(f"  {node_id}: !! {freshness['status']} !! (last poll {age_desc}, "
+                  f"threshold={freshness['stale_after_minutes']}min)")
 
     legacy = health.get("legacy_bandwidth_automation", inst.detect_legacy_bandwidth_automation())
     print("\n== Legacy bandwidth automation ==")
@@ -2101,6 +2133,30 @@ def cmd_apply_due(args):
     for pending in sm.list_pending_renewals(conn):
         pending_backlog.setdefault(pending["vpsid"], []).append(pending)
 
+    # v1.11.0 P0 fix -- real production incident: the LIVE 2-snapshot baseline
+    # (_renewal_baseline_for_vpsid, below) always looks at whatever the two most recent
+    # snapshots happen to be, with no regard for how OLD they are. If monitoring has
+    # silently stalled (the exact lock-contention incident this release fixes), those
+    # snapshots could describe VPS state from many hours ago -- computing a "fresh"-looking
+    # baseline from stale data and writing to production on it would be an unsafe automatic
+    # write based on insufficient evidence. The DURABLE BACKLOG path is NOT affected: a
+    # backlog entry was captured by detect_renewal_candidates WHILE monitoring was last
+    # known fresh, and v1.10.12 exists specifically so a delayed authorization/missed cycle
+    # never loses that already-good evidence -- it must keep being honored even while
+    # monitoring is currently stalled, so this guard never touches it. Freshness is
+    # recomputed on every call, so processing resumes automatically the moment a real poll
+    # lands again; nothing here needs to be manually re-armed.
+    stale_minutes = sm.load_stale_threshold_minutes(CONFIG_DIR)
+    freshness = sm.compute_monitor_freshness(conn, stale_after_minutes=stale_minutes)
+    live_baseline_blocked = freshness["status"] in ("STALE", "INVALID")
+    if live_baseline_blocked:
+        age_desc = (f"{round(freshness['age_seconds'] / 60, 1)} min ago"
+                    if freshness["age_seconds"] is not None else "unparseable timestamp")
+        print(f"WARNING: monitor data is {freshness['status']} ({age_desc}, "
+              f"threshold={stale_minutes}min) -- skipping any NEW live-baseline renewal "
+              f"detection this cycle (durable backlog entries, if any, are still "
+              f"processed normally). This resolves automatically once a fresh poll lands.")
+
     applied, skipped, deferred = [], [], []
     for vpsid in vpsids:
         # CRITICAL: one VPS's exception (network blip, unexpected API shape, etc.) must never
@@ -2128,6 +2184,12 @@ def cmd_apply_due(args):
                 old_quota, old_used, event_ts = (backlog_entry["old_quota_gb"],
                                                    backlog_entry["old_used_gb"], backlog_entry["event_ts"])
                 backlog_period_key = backlog_entry["period_key"]
+            elif live_baseline_blocked:
+                # See the freshness guard above this loop -- never compute a NEW live
+                # baseline from stale/invalid monitor data. Already-detected backlog
+                # evidence (the `if backlog_entry is not None` branch above) is unaffected.
+                skipped.append((vpsid, "SKIPPED_STALE_MONITOR_DATA"))
+                continue
             else:
                 # apply-due must NEVER act on a hypothetical "as if renewed right now"
                 # baseline -- only a REAL observed reset pattern (two snapshots: quota
