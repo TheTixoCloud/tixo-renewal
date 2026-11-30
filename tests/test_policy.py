@@ -359,3 +359,39 @@ def test_minimum_floor_composed_with_rounding_matches_all_seven_examples():
         exact = pol.compute_renewal_quota(p, old_quota, old_used)
         effective = pol.apply_minimum_renewal_floor(pol.round_quota_for_virtualizor(exact))
         assert effective == expected, f"old_quota={old_quota} old_used={old_used} gift={gift}: got {effective}, expected {expected}"
+
+
+# v1.11.0 -- real production regression fixtures (IR1 + IR2, historical observations, replayed
+# here purely as test data; NEVER against production). new_quota = ceil(max(0, old_quota -
+# pre_reset_usage) + monthly_grant_gb), monthly_grant_gb=100, carryover enabled, no cap.
+PRODUCTION_RENEWAL_FIXTURES = [
+    # (vpsid_label, old_quota_gb, pre_reset_usage_gb, expected_new_quota_gb)
+    ("62", Decimal("3058"), Decimal("2093.93"), Decimal("1065")),
+    ("63", Decimal("12736"), Decimal("9515.07"), Decimal("3321")),
+    ("64", Decimal("9500"), Decimal("7592.81"), Decimal("2008")),
+    ("65", Decimal("86"), Decimal("8.95"), Decimal("178")),
+    ("68", Decimal("1347"), Decimal("1004.54"), Decimal("443")),
+    ("69", Decimal("14213"), Decimal("14214.59"), Decimal("100")),
+    ("70", Decimal("9593"), Decimal("9595.09"), Decimal("100")),
+    ("71", Decimal("2820"), Decimal("2603.28"), Decimal("317")),
+    ("72", Decimal("10494"), Decimal("9641.48"), Decimal("953")),
+    ("119", Decimal("25950"), Decimal("22939.28"), Decimal("3111")),
+    ("121", Decimal("21100"), Decimal("21106.50"), Decimal("100")),
+    ("IR2-11", Decimal("30100"), Decimal("21015.98"), Decimal("9185")),
+    ("IR2-13", Decimal("3100"), Decimal("2206.03"), Decimal("994")),
+    ("IR2-14", Decimal("400"), Decimal("115.77"), Decimal("385")),
+]
+
+
+def test_production_renewal_fixtures_match_the_official_formula():
+    """Every one of these is a historical, already-settled production observation (IR1/IR2) --
+    replayed here purely as a correctness fixture for the formula pipeline
+    (compute_renewal_quota -> round_quota_for_virtualizor -> apply_minimum_renewal_floor).
+    This test NEVER touches production and never re-applies any of these operations."""
+    for label, old_quota, old_used, expected in PRODUCTION_RENEWAL_FIXTURES:
+        p = _policy(100)
+        exact = pol.compute_renewal_quota(p, old_quota, old_used)
+        effective = pol.apply_minimum_renewal_floor(pol.round_quota_for_virtualizor(exact))
+        assert effective == expected, (
+            f"VPS {label}: old_quota={old_quota} old_used={old_used}: "
+            f"got {effective}, expected {expected}")

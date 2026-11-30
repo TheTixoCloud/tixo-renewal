@@ -911,3 +911,60 @@ def test_large_clock_drift_beyond_tolerance_is_rejected_not_silently_trusted():
     ok, detail = check_monthly_anniversary(created_epoch, drifted_event_ts)
     assert ok is False
     assert "off-anniversary" in detail
+
+
+# 35. Low-usage reset detection (v1.11.0 P0 fix -- real production incident, VPS 65) -----------
+
+def test_low_usage_reset_is_not_misclassified_as_manual_correction():
+    """Real production incident: VPS 65, old_quota=86GB, pre-reset usage=8.95GB -- a
+    completely legitimate monthly reset. The OLD heuristic required an absolute usage drop of
+    at least 10GB before treating anything as reset-shaped, which silently rejected this
+    (drop=8.95 < 10) purely because the VPS's total allowance was small, not because the
+    event was actually ambiguous. Post-reset usage near-zero (here, 0) must be recognized as
+    reset-like regardless of how small the pre-reset usage was."""
+    eng = CarryoverEngine(fixed_reset_keys=set())
+    e = ev("USAGE_DROP_REVIEW", 65, "created-65", "T1", "T2",
+           old_q=86, new_q=86, old_u="8.95", new_u=0)
+    eng.ingest_event(e)
+    p = eng.get_proposals()[0]
+    assert not any("manual usage correction" in r for r in p.reasons), p.reasons
+    assert p.monthly_base_gb == Decimal("100")
+    assert p.remaining_gb == Decimal("77.05")
+    assert p.proposed_new_quota_gb == Decimal("177.05")  # rounds up to 178 at the policy layer
+
+
+def test_low_usage_reset_falsifiable_against_the_old_absolute_drop_floor():
+    """Falsifiability check for the fix above: reproduce the OLD buggy condition inline
+    (absolute drop < 10GB forces rejection) and confirm it WOULD have wrongly rejected the
+    exact same VPS-65-shaped event -- proving the new test above is actually exercising the
+    fix, not passing for an unrelated reason."""
+    old_u, new_u = Decimal("8.95"), Decimal("0")
+    drop = old_u - new_u
+    old_buggy_rejected = drop < Decimal(10) or new_u > old_u * Decimal("0.1")
+    assert old_buggy_rejected is True  # confirms the old logic really did reject this case
+
+
+def test_tiny_usage_noise_on_a_large_vps_is_still_rejected_as_correction():
+    """A real guard against the OTHER failure mode: removing the absolute floor entirely
+    must not start treating ordinary usage fluctuation on a large VPS as reset-like. Quota
+    1000, usage drifts 50.5 -> 50.0 (0.5GB noise, nowhere near zero in absolute or relative
+    terms) must still be classified as a manual correction, not a reset."""
+    eng = CarryoverEngine(fixed_reset_keys=set())
+    e = ev("USAGE_DROP_REVIEW", 66, "created-66", "T1", "T2",
+           old_q=1000, new_q=1000, old_u="50.5", new_u="50.0")
+    eng.ingest_event(e)
+    p = eng.get_proposals()[0]
+    assert any("manual usage correction" in r for r in p.reasons)
+
+
+def test_small_accumulated_post_reset_usage_relative_to_old_usage_still_detected():
+    """A reset observed slightly late (some usage already accumulated since the real reset)
+    must still be recognized via the existing relative-to-old-usage check even when it isn't
+    near-zero in absolute terms -- old_usage=900, new_usage=50 (just over the 1GB absolute
+    floor, but far below 10% of old_usage)."""
+    eng = CarryoverEngine(fixed_reset_keys=set())
+    e = ev("USAGE_DROP_REVIEW", 67, "created-67", "T1", "T2",
+           old_q=1000, new_q=1000, old_u=900, new_u=50)
+    eng.ingest_event(e)
+    p = eng.get_proposals()[0]
+    assert not any("manual usage correction" in r for r in p.reasons)

@@ -35,6 +35,19 @@ UNKNOWN_CREATED = "UNKNOWN"
 MONTHLY_BASE_GB = Decimal("100")
 INITIAL_GRANT_GB = Decimal("100")
 
+# v1.11.0 P0 fix -- real production incident, VPS 65 (IR1, 2026-11-2x): old_quota=86GB,
+# pre-reset usage=8.95GB, a completely legitimate monthly reset. The ORIGINAL heuristic below
+# required an ABSOLUTE drop of >=10GB before treating anything as reset-shaped, which silently
+# rejects every genuine reset on a low-quota VPS whose entire monthly allowance never reaches
+# 10GB of consumption -- the event is real, just small, because the VPS itself is small. The
+# fix is NOT to remove the floor (an arbitrary tiny counter wobble must still never look like a
+# renewal): post-reset usage is compared against this ABSOLUTE near-zero floor (Virtualizor
+# resets the usage counter to ~0, not to some fraction of its old value) INSTEAD of requiring
+# the drop itself to clear 10GB. A VPS that was already always near-zero usage is still caught
+# further downstream by the calendar-anniversary eligibility gate below -- this floor only
+# decides whether the pattern LOOKS reset-shaped, never whether it is auto-applied.
+NEAR_ZERO_POST_RESET_USAGE_FLOOR_GB = Decimal("1")
+
 # How many calendar days of slack are allowed between a reset event's timestamp and the
 # verified monthly-anniversary day-of-month before it is rejected as "off-anniversary." This
 # is a documented, deliberately narrow assumption (not a proven business rule) to account for
@@ -396,13 +409,21 @@ class CarryoverEngine:
         if old_u is None or new_u is None or old_u <= new_u:
             reasons.append("usage did not decrease; not a reset pattern")
         elif old_q and old_q > 0:
-            drop = old_u - new_u
-            # Mirrors Guard V2's own heuristic (Phase 1): a full monthly reset drops usage to
-            # ~0; a small drop is more likely a manual usage correction than a real reset.
-            # Requirement #5: distinguish the two in the audit trail. Both still end up
-            # FROZEN_FOR_REVIEW (neither is ever auto-applied), but the reason differs so a
-            # human reviewer knows which kind of event they are looking at.
-            if drop < Decimal(10) or new_u > old_u * Decimal("0.1"):
+            # Mirrors Guard V2's own heuristic (Phase 1), FIXED in v1.11.0 (see
+            # NEAR_ZERO_POST_RESET_USAGE_FLOOR_GB's module-level comment -- real incident,
+            # VPS 65, a legitimate low-usage reset the old absolute-10GB-drop floor rejected).
+            # A full monthly reset drops usage to ~0 -- evaluated here as an ABSOLUTE
+            # near-zero check on the POST-reset usage itself (never on the size of the drop,
+            # which unfairly penalizes small-quota VPS), OR the existing relative check
+            # (post-reset usage is a small fraction of pre-reset usage) for cases where some
+            # usage has already accumulated between the real reset and this poll. A small
+            # drop that satisfies NEITHER is more likely a manual usage correction than a
+            # real reset. Requirement #5: distinguish the two in the audit trail. Both still
+            # end up FROZEN_FOR_REVIEW (neither is ever auto-applied), but the reason differs
+            # so a human reviewer knows which kind of event they are looking at.
+            near_zero_absolute = new_u <= NEAR_ZERO_POST_RESET_USAGE_FLOOR_GB
+            near_zero_relative = new_u <= old_u * Decimal("0.1")
+            if not (near_zero_absolute or near_zero_relative):
                 reasons.append("usage decrease not strongly reset-like; likely a manual usage "
                                 "correction rather than a monthly reset -- classify before acting")
 
