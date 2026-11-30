@@ -225,6 +225,44 @@ def verify_units_status(unit_pairs) -> dict:
     return report
 
 
+# v1.11.0: the lock-bounded-wait fix (renewal_cli.LOCK_WAIT_TIMEOUT_SECONDS/
+# LOCK_CONFLICT_EXIT_CODE) means a run that could never acquire the shared lock within the
+# bounded wait now exits with a DEDICATED code (75) instead of either silently skipping
+# (the old `-n` behavior) or crashing. `SuccessExitStatus=75` on the unit means systemd
+# does NOT treat this as a failed unit (verify_units_status's `service_is_failed` check
+# above would miss it entirely for that reason) -- it must be checked separately via the
+# unit's own last-exit-code property, which systemd always retains regardless of
+# SuccessExitStatus.
+LOCK_CONFLICT_EXIT_CODE = 75
+LOCK_SHARING_UNITS = (
+    ("virt-renewal-monitor.service", "virt-renewal-monitor.timer"),
+    ("virt-renewal-apply.service", "virt-renewal-apply.timer"),
+)
+
+
+def check_recent_lock_conflicts(unit_pairs=LOCK_SHARING_UNITS) -> dict:
+    """Read-only: for each service that shares the renewal lock, reports whether its MOST
+    RECENT run exited with LOCK_CONFLICT_EXIT_CODE (i.e. the bounded wait expired without
+    ever acquiring the lock -- real, persistent contention, not a normal single-run race).
+    This is a single-run snapshot, not a historical count -- the caller (readiness_notifier,
+    via its existing problem-set diff/dedup) is what turns a PERSISTENTLY present conflict
+    into a non-spammy, deduplicated alert across repeated checks, and a resolved one into an
+    automatic recovery notification. Never modifies anything."""
+    report = {}
+    for service, _timer in unit_pairs:
+        result = _systemctl("show", service, "-p", "ExecMainStatus", "--value")
+        raw = (result["stdout"] or "").strip()
+        try:
+            last_exit_code = int(raw)
+        except ValueError:
+            last_exit_code = None
+        report[service] = {
+            "last_exit_code": last_exit_code,
+            "lock_conflict": last_exit_code == LOCK_CONFLICT_EXIT_CODE,
+        }
+    return report
+
+
 # ---------- v1.10.13: independent watchdog for the readiness notifier itself -----------------
 
 NOTIFIER_UNIT = ("virt-renewal-readiness-notifier.service", "virt-renewal-readiness-notifier.timer")

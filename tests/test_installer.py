@@ -847,3 +847,55 @@ def test_health_check_missing_monitor_data_is_not_a_problem_for_a_fresh_install(
     node = renewal_cli.nodes_mod.load_nodes(renewal_cli._node_config_path())[0]
     assert result["monitor_freshness"][node.node_id]["status"] == "MISSING"
     assert result["ok"] is True
+
+
+# ---------- v1.11.0 P0: lock-conflict detection (SuccessExitStatus=75 hides from is-failed) ----
+
+def test_health_check_flags_persistent_lock_conflict_on_the_monitor_service(cli_env, monkeypatch):
+    """A lock-timeout (exit 75) does NOT fail the unit (SuccessExitStatus=75 on the real
+    template), so the ordinary is-failed check can never see it -- this is exactly the gap
+    that let the real 42-hour incident hide. check_recent_lock_conflicts must catch it via
+    the unit's own last-exit-code property instead."""
+    import service_activation as sa
+
+    def fake_systemctl(*args, **kwargs):
+        if args and args[0] == "is-enabled":
+            return {"ok": True, "stdout": "enabled", "stderr": ""}
+        if args and args[0] == "is-active":
+            return {"ok": True, "stdout": "active", "stderr": ""}
+        if args and args[0] == "is-failed":
+            return {"ok": True, "stdout": "inactive", "stderr": ""}  # NOT failed -- the gap
+        if args and args[0] == "show" and "virt-renewal-monitor.service" in args:
+            return {"ok": True, "stdout": "75", "stderr": ""}
+        if args and args[0] == "show":
+            return {"ok": True, "stdout": "0", "stderr": ""}
+        return {"ok": True, "stdout": "", "stderr": ""}
+
+    monkeypatch.setattr(sa, "_systemctl", fake_systemctl)
+    renewal_cli.cmd_install(argparse_namespace())
+    result = installer.health_check(cli_env["config_dir"], cli_env["state_dir"], check_systemd=True)
+    assert result["ok"] is False
+    assert any("could not acquire the shared renewal lock" in p for p in result["problems"])
+    assert result["lock_conflicts"]["virt-renewal-monitor.service"]["lock_conflict"] is True
+    assert result["lock_conflicts"]["virt-renewal-apply.service"]["lock_conflict"] is False
+
+
+def test_health_check_normal_zero_exit_is_never_flagged_as_a_lock_conflict(cli_env, monkeypatch):
+    import service_activation as sa
+
+    def fake_systemctl(*args, **kwargs):
+        if args and args[0] == "is-enabled":
+            return {"ok": True, "stdout": "enabled", "stderr": ""}
+        if args and args[0] == "is-active":
+            return {"ok": True, "stdout": "active", "stderr": ""}
+        if args and args[0] == "is-failed":
+            return {"ok": True, "stdout": "inactive", "stderr": ""}
+        if args and args[0] == "show":
+            return {"ok": True, "stdout": "0", "stderr": ""}
+        return {"ok": True, "stdout": "", "stderr": ""}
+
+    monkeypatch.setattr(sa, "_systemctl", fake_systemctl)
+    renewal_cli.cmd_install(argparse_namespace())
+    result = installer.health_check(cli_env["config_dir"], cli_env["state_dir"], check_systemd=True)
+    assert result["ok"] is True
+    assert not any("could not acquire the shared renewal lock" in p for p in result["problems"])

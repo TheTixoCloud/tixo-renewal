@@ -816,4 +816,28 @@ def health_check(config_dir: str, state_dir: str, check_systemd: bool = False) -
                     f"{status['service']} is in a FAILED state -- check "
                     f"'journalctl -u {status['service']}' for the real cause")
 
+        # v1.11.0: a lock-contention timeout does NOT fail the unit (SuccessExitStatus=75),
+        # so the is-failed check above can never see it -- this is the one real gap that
+        # let the 42-hour incident go unnoticed for as long as it did. Checked only if the
+        # unit itself is enabled/active (an intentionally-disabled timer reporting its last
+        # historical exit code would be noise, not news).
+        monitor_enabled = systemd_status.get("virt-renewal-monitor.timer", {}).get("is_enabled") == "enabled"
+        apply_enabled = write_approved and systemd_status.get("virt-renewal-apply.timer", {}).get("is_enabled") == "enabled"
+        if monitor_enabled or apply_enabled:
+            lock_conflicts = sa.check_recent_lock_conflicts()
+            report["lock_conflicts"] = lock_conflicts
+            for service, info in lock_conflicts.items():
+                if (service == "virt-renewal-apply.service" and not apply_enabled):
+                    continue
+                if (service == "virt-renewal-monitor.service" and not monitor_enabled):
+                    continue
+                if info["lock_conflict"]:
+                    report["ok"] = False
+                    report["problems"].append(
+                        f"{service}'s most recent run could not acquire the shared renewal "
+                        f"lock within the bounded wait (persistent contention, exit code "
+                        f"{sa.LOCK_CONFLICT_EXIT_CODE}) -- check whether monitor and apply "
+                        f"are both still scheduled per the fixed, staggered OnCalendar "
+                        f"baseline, not a drifted/custom schedule")
+
     return report
