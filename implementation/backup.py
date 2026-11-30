@@ -39,6 +39,45 @@ KNOWN_STATE_DATABASES = ("self.sqlite3", "inventory.sqlite3", "hostnet.sqlite3",
                           "emergency_policy.sqlite3")
 
 
+# v1.11.0 P0 security fix -- real production finding (IR1/IR2): scheduled backup archives
+# were created with the default umask-derived permissions (644), world-readable on a
+# multi-tenant host. The backup directory and its existing files were manually hardened
+# (dir 700, files 600) directly on both nodes; this enforces the same posture in code from
+# now on, for EVERY backup this project ever creates, regardless of the caller's umask --
+# never rely on a systemd UMask= directive alone (see the matching unit-template change),
+# since the plain `backup`/`backup-full` CLI commands run interactively too, outside any
+# systemd context.
+BACKUP_DIR_MODE = 0o700
+BACKUP_FILE_MODE = 0o600
+
+
+def _harden_dir(path: str) -> None:
+    os.chmod(path, BACKUP_DIR_MODE)
+
+
+def _harden_file(path: str) -> None:
+    os.chmod(path, BACKUP_FILE_MODE)
+
+
+def harden_existing_backups(backup_root: str) -> dict:
+    """Idempotent remediation: re-applies BACKUP_DIR_MODE/BACKUP_FILE_MODE to a backup
+    directory and every file already in it -- for installs upgrading from a version that
+    created backups before this fix existed (matches the manual hardening already applied
+    directly on IR1/IR2). Never touches anything outside backup_root. Safe to call on every
+    `doctor`/`install-upgrade` run; a no-op once permissions are already correct."""
+    result = {"dir_hardened": False, "files_hardened": []}
+    if not os.path.isdir(backup_root):
+        return result
+    _harden_dir(backup_root)
+    result["dir_hardened"] = True
+    for name in os.listdir(backup_root):
+        path = os.path.join(backup_root, name)
+        if os.path.isfile(path):
+            _harden_file(path)
+            result["files_hardened"].append(name)
+    return result
+
+
 class BackupEncryptionUnavailable(Exception):
     pass
 
@@ -57,6 +96,7 @@ def backup_db(db_path: str, backup_root: str, label: str = None) -> str:
     ts = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
     name = f"{ts}-{label}.sqlite3" if label else f"{ts}.sqlite3"
     Path(backup_root).mkdir(parents=True, exist_ok=True)
+    _harden_dir(backup_root)
     dest = os.path.join(backup_root, name)
     src_conn = sqlite3.connect(db_path)
     dest_conn = sqlite3.connect(dest)
@@ -65,6 +105,7 @@ def backup_db(db_path: str, backup_root: str, label: str = None) -> str:
     finally:
         dest_conn.close()
         src_conn.close()
+    _harden_file(dest)
     return dest
 
 
@@ -151,6 +192,7 @@ def restore_db(backup_path: str, target_db_path: str, allow_replay_risk: bool = 
     if os.path.exists(target_db_path):
         safety_copy = target_db_path + ".pre-restore.sqlite3"
         shutil.copy2(target_db_path, safety_copy)
+        _harden_file(safety_copy)
     # Verify the backup file is a readable, valid SQLite database before overwriting anything.
     check_conn = sqlite3.connect(backup_path)
     try:
@@ -159,6 +201,7 @@ def restore_db(backup_path: str, target_db_path: str, allow_replay_risk: bool = 
         check_conn.close()
     tmp_target = target_db_path + ".restoring.tmp"
     shutil.copy2(backup_path, tmp_target)
+    _harden_file(tmp_target)
     os.replace(tmp_target, target_db_path)  # atomic swap
 
 
@@ -171,6 +214,7 @@ def create_full_backup_archive(state_dir: str, config_dir: str, backup_root: str
     ts = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
     name = f"{ts}-{label}.tar.gz" if label else f"{ts}.tar.gz"
     Path(backup_root).mkdir(parents=True, exist_ok=True)
+    _harden_dir(backup_root)
     archive_path = os.path.join(backup_root, name)
 
     with tempfile.TemporaryDirectory() as staging:
@@ -203,6 +247,7 @@ def create_full_backup_archive(state_dir: str, config_dir: str, backup_root: str
             tar.add(db_dir, arcname="databases")
             tar.add(cfg_dir, arcname="config")
 
+    _harden_file(archive_path)
     return archive_path
 
 
@@ -285,6 +330,7 @@ def encrypt_backup_file(path: str, passphrase: str) -> str:
     )
     if proc.returncode != 0 or not os.path.exists(dest):
         raise RuntimeError(f"gpg encryption failed: {proc.stderr.decode('utf-8', 'replace')}")
+    _harden_file(dest)
     return dest
 
 

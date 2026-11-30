@@ -565,3 +565,64 @@ def test_cmd_backup_scheduled_run_telegram_delivery_skipped_when_bot_disabled(tm
     out = capsys.readouterr().out
     assert rc == 0
     assert "Telegram delivery skipped" in out
+
+
+# v1.11.0 P0 security fix -- real production finding: scheduled backup archives were being
+# created with 644 (world-readable) on a multi-tenant host. Backup dirs must be 0700 and
+# backup files 0600, enforced explicitly in code (never relying on umask alone).
+
+def test_create_full_backup_archive_sets_secure_permissions(state_and_config, tmp_path):
+    state_dir, config_dir = state_and_config
+    backup_root = str(tmp_path / "backups")
+    archive = backup.create_full_backup_archive(state_dir, config_dir, backup_root, label="test")
+    assert stat_mode_bits(backup_root) == 0o700
+    assert stat_mode_bits(archive) == 0o600
+
+
+def test_backup_db_sets_secure_permissions(state_and_config, tmp_path):
+    state_dir, config_dir = state_and_config
+    backup_root = str(tmp_path / "backups")
+    dest = backup.backup_db(os.path.join(state_dir, "inventory.sqlite3"), backup_root, label="t")
+    assert stat_mode_bits(backup_root) == 0o700
+    assert stat_mode_bits(dest) == 0o600
+
+
+def test_encrypted_backup_file_sets_secure_permissions(state_and_config, tmp_path):
+    if backup.shutil.which("gpg") is None and backup.shutil.which("gpg2") is None:
+        pytest.skip("gpg not available in this environment")
+    state_dir, config_dir = state_and_config
+    backup_root = str(tmp_path / "backups")
+    archive = backup.create_full_backup_archive(state_dir, config_dir, backup_root, label="test")
+    enc = backup.encrypt_backup_file(archive, "test-passphrase")
+    assert stat_mode_bits(enc) == 0o600
+
+
+def test_harden_existing_backups_fixes_legacy_world_readable_files(tmp_path):
+    """Falsifiability: simulate a pre-v1.11.0 backup directory/file created with the old,
+    insecure default permissions (644/755), then confirm the remediation function actually
+    fixes them -- this is exactly the manual hardening that was applied directly on IR1/IR2."""
+    backup_root = str(tmp_path / "backups")
+    os.makedirs(backup_root, mode=0o755)
+    legacy_file = os.path.join(backup_root, "20260101T000000Z-legacy.tar.gz")
+    with open(legacy_file, "w") as f:
+        f.write("not a real archive, just a permissions fixture")
+    os.chmod(legacy_file, 0o644)
+    assert stat_mode_bits(backup_root) == 0o755  # confirm the insecure starting state first
+    assert stat_mode_bits(legacy_file) == 0o644
+
+    result = backup.harden_existing_backups(backup_root)
+
+    assert result["dir_hardened"] is True
+    assert "20260101T000000Z-legacy.tar.gz" in result["files_hardened"]
+    assert stat_mode_bits(backup_root) == 0o700
+    assert stat_mode_bits(legacy_file) == 0o600
+
+
+def test_harden_existing_backups_is_a_safe_noop_for_a_missing_directory(tmp_path):
+    result = backup.harden_existing_backups(str(tmp_path / "does-not-exist"))
+    assert result == {"dir_hardened": False, "files_hardened": []}
+
+
+def stat_mode_bits(path):
+    import stat as _stat
+    return _stat.S_IMODE(os.stat(path).st_mode)

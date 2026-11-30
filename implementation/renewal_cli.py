@@ -259,6 +259,12 @@ After=network-online.target
 
 [Service]
 Type=oneshot
+# v1.11.0 P0 security fix: belt-and-suspenders alongside backup.py's own explicit chmod
+# calls (which are what actually guarantee correct permissions regardless of caller --
+# backup/backup-full run interactively too, outside systemd). UMask=0077 means even a
+# brief window between file creation and the explicit chmod() can never be world/group
+# readable on this specific unit's own writes.
+UMask=0077
 Environment=PYTHONPATH={libdir}
 Environment=TIXO_RENEWAL_INSTALL_DIR={workdir}
 ExecStart={python} {cli} backup-scheduled-run
@@ -1275,15 +1281,37 @@ def cmd_doctor(args):
         print(f"  {node.node_id}: {'stored' if stored else 'NOT stored (store-credentials to enable unattended apply)'}")
 
     print("\n== Backups ==")
+    # v1.11.0: remediate permissions on every doctor run -- idempotent, catches any backup
+    # created by a pre-v1.11.0 install (this project's own code never leaves one
+    # world/group-readable going forward, but an UPGRADE must not leave OLD ones exposed
+    # either; matches the manual hardening already applied directly on IR1/IR2).
     try:
-        backups = backup_mod.list_backups(BACKUP_DIR)
+        hardened = backup_mod.harden_existing_backups(BACKUP_DIR)
     except Exception:
-        backups = []
-    if backups:
-        print(f"  {len(backups)} backup(s) found, most recent: {sorted(backups)[-1]}")
+        hardened = {"dir_hardened": False, "files_hardened": []}
+    try:
+        db_only_backups = backup_mod.list_backups(BACKUP_DIR)
+    except Exception:
+        db_only_backups = []
+    try:
+        full_archives = backup_mod.list_backup_archives(BACKUP_DIR)
+    except Exception:
+        full_archives = []
+    if db_only_backups:
+        print(f"  Database-only snapshots (`backup`): {len(db_only_backups)} found, "
+              f"most recent: {sorted(db_only_backups)[-1]}")
     else:
+        print("  Database-only snapshots (`backup`): none found.")
+    if full_archives:
+        print(f"  Full archives (`backup-full`/scheduled): {len(full_archives)} found, "
+              f"most recent: {sorted(full_archives)[-1]}")
+    else:
+        print("  Full archives (`backup-full`/scheduled): none found.")
+    if not db_only_backups and not full_archives:
         notices.append("no backups exist yet -- run 'backup' before enabling automatic renewal")
-        print("  None found.")
+    if hardened["dir_hardened"] or hardened["files_hardened"]:
+        print(f"  Permissions enforced: dir={hardened['dir_hardened']}, "
+              f"{len(hardened['files_hardened'])} file(s) set to 0600")
 
     print("\n== Writer state ==")
     write_approved = os.path.exists(WRITE_APPROVAL_MARKER)
