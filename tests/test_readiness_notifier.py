@@ -326,3 +326,34 @@ def test_send_telegram_alert_silent_noop_when_not_configured(tmp_path):
     config_dir = str(tmp_path / "config")
     os.makedirs(config_dir)
     notifier.send_telegram_alert(config_dir, "hello")  # must not raise
+
+
+# ---------- v1.11.0: alert log rotation (unbounded-log finding) ----------------------------
+
+def test_alert_log_rotates_when_it_grows_past_the_size_cap(tmp_path, monkeypatch):
+    """Finding from the performance/security audit: the alert log is appended to forever.
+    Normally slow-growing (dedup means only genuinely NEW alerts are written), but not
+    bounded -- this is a cheap, safe rotation that caps it without losing recent history."""
+    import readiness_notifier as rn
+    alert_log = str(tmp_path / "alerts.log")
+    monkeypatch.setattr(rn, "ALERT_LOG_MAX_BYTES", 100)  # tiny, to trigger rotation in-test
+    Path(alert_log).write_text("x" * 200)  # already past the (patched) cap
+    rn._rotate_alert_log_if_large(alert_log)
+    assert not os.path.exists(alert_log)
+    assert os.path.exists(alert_log + ".1")
+    assert len(Path(alert_log + ".1").read_text()) == 200
+
+
+def test_alert_log_not_rotated_while_under_the_size_cap(tmp_path, monkeypatch):
+    import readiness_notifier as rn
+    alert_log = str(tmp_path / "alerts.log")
+    monkeypatch.setattr(rn, "ALERT_LOG_MAX_BYTES", 1000)
+    Path(alert_log).write_text("short")
+    rn._rotate_alert_log_if_large(alert_log)
+    assert os.path.exists(alert_log)
+    assert not os.path.exists(alert_log + ".1")
+
+
+def test_alert_log_rotation_is_a_safe_noop_for_a_missing_file(tmp_path):
+    import readiness_notifier as rn
+    rn._rotate_alert_log_if_large(str(tmp_path / "does-not-exist.log"))  # must not raise

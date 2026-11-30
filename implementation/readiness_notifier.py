@@ -61,6 +61,22 @@ def save_notified_state(path: str, notified: set) -> None:
     os.replace(tmp, path)
 
 
+# v1.11.0: this file is appended to forever (only on genuinely new, deduplicated alerts, so
+# growth is normally slow -- but "normally slow" is not "bounded", and a flapping/noisy
+# condition could still grow it without limit over months/years). One cheap size-based
+# rotation keeps it bounded without losing recent history or needing a cron/logrotate
+# dependency this project doesn't otherwise require.
+ALERT_LOG_MAX_BYTES = 10 * 1024 * 1024
+
+
+def _rotate_alert_log_if_large(alert_log_path: str) -> None:
+    try:
+        if os.path.exists(alert_log_path) and os.path.getsize(alert_log_path) > ALERT_LOG_MAX_BYTES:
+            os.replace(alert_log_path, alert_log_path + ".1")
+    except OSError:
+        pass  # rotation is best-effort; a failure here must never block writing a real alert
+
+
 def build_alert_text(vpsid: int, reason: str, proposed_new_quota_gb: str,
                       renewal_period_key: str, node_id: str) -> str:
     return (
@@ -207,6 +223,7 @@ def run(db_path: str, node_id: str, policy_config_path: str,
         pass  # syslog socket unavailable (e.g. in a test sandbox) -- file log below still works
 
     if new_alerts:
+        _rotate_alert_log_if_large(alert_log_path)
         with open(alert_log_path, "a") as f:
             for d in new_alerts:
                 text = build_alert_text(
@@ -237,6 +254,7 @@ def run(db_path: str, node_id: str, policy_config_path: str,
         newly_broken = current_problems - previously_notified
         recovered = previously_notified - current_problems
 
+        _rotate_alert_log_if_large(alert_log_path)
         with open(alert_log_path, "a") as f:
             for p in sorted(newly_broken):
                 text = f"HEALTH PROBLEM (node={node_id}): {p}"
