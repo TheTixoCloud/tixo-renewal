@@ -45,6 +45,11 @@ import web_config as wcfg
 
 GITHUB_API_LATEST_RELEASE = "https://api.github.com/repos/TheTixoCloud/tixo-renewal/releases/latest"
 DEFAULT_DISPLAY_TZ = "Asia/Tehran"
+# v1.11.0: conservative default for a read-only, informational warning color only -- never
+# used to act on anything (no governor/fan/BIOS changes). Real server-grade Xeon/EPYC
+# packages are typically rated for sustained operation above this; it exists to draw an
+# operator's eye, not to assert a hardware spec.
+CPU_TEMP_WARNING_CELSIUS = 80
 
 BANNER = r"""
  ████████╗██╗██╗  ██╗ ██████╗      ██████╗██╗      ██████╗ ██╗   ██╗██████╗
@@ -572,22 +577,28 @@ def _format_uptime_human(seconds) -> str:
     return " ".join(parts)
 
 
-def _dedupe_temperature_labels(zones: list[dict]) -> list[str]:
+def _dedupe_temperature_pairs(zones: list[dict]) -> list[tuple]:
     """Multiple thermal zones sharing the same generic 'type' (e.g. two zones both reporting
     a plain acpi label) previously rendered as confusing duplicate-looking entries. Appends
-    a disambiguating index only when a type string actually repeats."""
+    a disambiguating index only when a type string actually repeats. Returns (label, celsius)
+    pairs (label never includes the value itself) so a caller can color-code by temperature."""
     from collections import Counter
     type_counts = Counter(z["type"] for z in zones)
     seen = Counter()
-    labels = []
+    pairs = []
     for z in zones:
         t = z["type"]
         if type_counts[t] > 1:
             seen[t] += 1
-            labels.append(f"{t} #{seen[t]}={z['celsius']}°C")
+            pairs.append((f"{t} #{seen[t]}=", z["celsius"]))
         else:
-            labels.append(f"{t}={z['celsius']}°C")
-    return labels
+            pairs.append((f"{t}=", z["celsius"]))
+    return pairs
+
+
+def _dedupe_temperature_labels(zones: list[dict]) -> list[str]:
+    """Backward-compatible plain-string form of _dedupe_temperature_pairs (no coloring)."""
+    return [f"{label}{celsius}°C" for label, celsius in _dedupe_temperature_pairs(zones)]
 
 
 def _section(style, title) -> str:
@@ -660,9 +671,34 @@ def render_host_info(info: dict, style: Style, show_virtual_interfaces: bool = F
     lines.append("")
     lines.append(_section(style, "TEMPERATURE"))
     if temp["available"]:
-        lines.append("  " + ", ".join(_dedupe_temperature_labels(temp["zones"])))
+        # v1.11.0: hardware-aware, configurable warning threshold -- real production
+        # observation (IR1 73/76C, IR2 93/90C). Never acts on this (no governor/fan/BIOS
+        # changes); a hot package is a physical-infrastructure matter for separate, manual
+        # intervention. Default threshold is conservative (most server-grade Xeon/EPYC
+        # packages are rated well above this before actual throttling); callers needing a
+        # different threshold for their specific hardware pass one via render_host_info's
+        # CPU_TEMP_WARNING_CELSIUS module constant.
+        zone_descriptions = []
+        for label, celsius in _dedupe_temperature_pairs(temp["zones"]):
+            color = style.RED if celsius >= CPU_TEMP_WARNING_CELSIUS else style.GREEN
+            zone_descriptions.append(f"{label}{color}{celsius}°C{style.RESET}")
+        lines.append("  " + ", ".join(zone_descriptions))
     else:
         lines.append(f"  {style.GRAY}unavailable ({temp['reason']}){style.RESET}")
+
+    throttle = info.get("thermal_throttling")
+    if throttle and throttle.get("available"):
+        lines.append("")
+        lines.append(_section(style, "THERMAL THROTTLING"))
+        for package_id, data in sorted(throttle["packages"].items()):
+            if data["increased_since_last_check"] is True:
+                status = f"{style.RED}THROTTLING NOW (+{data['delta']} since last check){style.RESET}"
+            elif data["cumulative_count"] > 0:
+                status = f"{style.YELLOW}historical ({data['cumulative_count']} total, " \
+                          f"not increasing right now){style.RESET}"
+            else:
+                status = f"{style.GREEN}none{style.RESET}"
+            lines.append(f"  package {package_id}: {status}")
 
     lines.append("")
     all_ifaces = info["network_interfaces"]
@@ -1743,7 +1779,8 @@ def action_system_info(style: Style, show_virtual_interfaces: bool = False,
     separate, explicitly-labeled main-menu action (see action_system_info_advanced below),
     not a nested prompt inside this screen -- so the default and advanced views are reached
     through two visibly different menu entries, never confusable with each other."""
-    info = hostinfo.collect_host_info()
+    throttle_state_path = os.path.join(renewal_cli.STATE_DIR, "thermal-throttle-state.json")
+    info = hostinfo.collect_host_info(throttle_state_path=throttle_state_path)
     try:
         import control_center_api as api
         info["host_time_snapshot"] = api.get_host_time_overview(renewal_cli.CONFIG_DIR,

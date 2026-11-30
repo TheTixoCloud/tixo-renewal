@@ -193,6 +193,107 @@ def get_temperature_info() -> dict:
     return {"available": True, "reason": None, "zones": zones}
 
 
+# v1.11.0: lightweight, read-only thermal-throttling reporting -- real production
+# observation (IR1: packages at 73C/76C, one with historical throttling events; IR2:
+# 93C/90C, throttling events detected). NEVER touches CPU governors, fans, BIOS, or any
+# kernel tuning -- read-only reporting only; a hot package is a physical infrastructure
+# matter for separate intervention, never something this software acts on automatically.
+def _physical_package_ids_by_logical_cpu() -> dict:
+    """Maps logical CPU index -> physical package id, parsed from /proc/cpuinfo (same
+    source get_cpu_info already reads) -- never from counting /sys entries, which would
+    silently miss offline CPUs."""
+    text = _read_text("/proc/cpuinfo")
+    if not isinstance(text, str):
+        return {}
+    mapping = {}
+    current_cpu = None
+    for line in text.splitlines():
+        if line.startswith("processor"):
+            current_cpu = int(line.split(":", 1)[1].strip())
+        elif line.startswith("physical id") and current_cpu is not None:
+            mapping[current_cpu] = line.split(":", 1)[1].strip()
+    return mapping
+
+
+def get_thermal_throttle_info(state_path: str = None, base_dir: str = "/sys/devices/system/cpu") -> dict:
+    """Reads each physical package's CUMULATIVE (since-boot) thermal throttle count exactly
+    ONCE per package -- `/sys/devices/system/cpu/cpuN/thermal_throttle/package_throttle_count`
+    is REPLICATED across every logical CPU (thread) sharing that package, so summing across
+    all cpuN entries would massively over-count; this reads only the lowest-numbered logical
+    CPU for each distinct physical package id.
+
+    If `state_path` is given, persists the last-seen count per package and reports whether
+    it has INCREASED since the previous call -- this is what actually distinguishes "this
+    package throttled at some point in its uptime" (a cumulative counter that can be
+    nonzero forever after a single past event) from "this package is throttling RIGHT NOW,
+    as of this check" (the counter moved since we last looked). Without `state_path`, only
+    the cumulative counts are returned (still accurate, just without the delta signal).
+
+    Returns {"available": bool, "reason": str|None,
+             "packages": {package_id: {"cumulative_count": int,
+                                        "increased_since_last_check": bool|None,
+                                        "delta": int|None}}}."""
+    base = Path(base_dir)
+    if not base.is_dir():
+        return {"available": False, "reason": UNAVAILABLE, "packages": {}}
+
+    cpu_to_package = _physical_package_ids_by_logical_cpu()
+    if not cpu_to_package:
+        return {"available": False, "reason": UNSUPPORTED, "packages": {}}
+
+    representative_cpu_for_package = {}
+    for cpu_idx, package_id in sorted(cpu_to_package.items()):
+        representative_cpu_for_package.setdefault(package_id, cpu_idx)
+
+    counts = {}
+    for package_id, cpu_idx in representative_cpu_for_package.items():
+        count_path = base / f"cpu{cpu_idx}" / "thermal_throttle" / "package_throttle_count"
+        raw = _read_text(str(count_path))
+        if raw == PERMISSION_DENIED:
+            return {"available": False, "reason": PERMISSION_DENIED, "packages": {}}
+        if raw is None:
+            continue  # this kernel/platform doesn't expose it -- never fabricate a 0
+        try:
+            counts[package_id] = int(raw.strip())
+        except ValueError:
+            continue
+
+    if not counts:
+        return {"available": False, "reason": UNSUPPORTED, "packages": {}}
+
+    previous = {}
+    if state_path:
+        try:
+            import json
+            if os.path.exists(state_path):
+                previous = json.loads(Path(state_path).read_text()).get("counts", {})
+        except (OSError, ValueError):
+            previous = {}
+
+    packages = {}
+    for package_id, cumulative in counts.items():
+        prev_count = previous.get(package_id)
+        if prev_count is None:
+            packages[package_id] = {"cumulative_count": cumulative,
+                                     "increased_since_last_check": None, "delta": None}
+        else:
+            delta = cumulative - prev_count
+            packages[package_id] = {"cumulative_count": cumulative,
+                                     "increased_since_last_check": delta > 0, "delta": delta}
+
+    if state_path:
+        try:
+            import json
+            Path(state_path).parent.mkdir(parents=True, exist_ok=True)
+            tmp = state_path + ".tmp"
+            Path(tmp).write_text(json.dumps({"counts": counts}))
+            os.replace(tmp, state_path)
+        except OSError:
+            pass  # best-effort persistence; the current snapshot above is still returned
+
+    return {"available": True, "reason": None, "packages": packages}
+
+
 def _ipv4_for_interface(name: str):
     """IPv4 address for one interface via the SIOCGIFADDR ioctl (stdlib fcntl+socket, no
     subprocess). Returns None if the interface has no IPv4 address or the ioctl fails (e.g.
@@ -348,7 +449,7 @@ def get_host_timezone() -> str:
         return UNAVAILABLE
 
 
-def collect_host_info(disk_paths: list[str] = None) -> dict:
+def collect_host_info(disk_paths: list[str] = None, throttle_state_path: str = None) -> dict:
     """Single entry point assembling everything above. Cheap: a handful of /proc and /sys
     reads, no subprocess calls, no polling loop -- safe to call on every dashboard refresh."""
     return {
@@ -359,6 +460,7 @@ def collect_host_info(disk_paths: list[str] = None) -> dict:
         "uptime": get_uptime_and_load(),
         "usage": get_cpu_memory_usage_snapshot(),
         "temperature": get_temperature_info(),
+        "thermal_throttling": get_thermal_throttle_info(throttle_state_path),
         "network_interfaces": get_network_interfaces(),
         "host_timezone": get_host_timezone(),
     }

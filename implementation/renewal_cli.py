@@ -2358,7 +2358,8 @@ def cmd_hostinfo(args):
     VPS -- see implementation/hostinfo.py for what "unavailable" vs "unsupported" vs
     "permission_denied" means for each field."""
     import hostinfo as hostinfo_mod
-    info = hostinfo_mod.collect_host_info()
+    throttle_state_path = os.path.join(STATE_DIR, "thermal-throttle-state.json")
+    info = hostinfo_mod.collect_host_info(throttle_state_path=throttle_state_path)
     import json
     print(json.dumps(info, indent=2, default=str))
     return 0

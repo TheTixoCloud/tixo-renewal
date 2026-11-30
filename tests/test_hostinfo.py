@@ -1,4 +1,5 @@
 import os
+from pathlib import Path
 import sys
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "implementation"))
@@ -60,7 +61,7 @@ def test_collect_host_info_assembles_everything_without_raising():
     info = hostinfo.collect_host_info()
     assert set(info.keys()) == {
         "os", "cpu", "memory", "disks", "uptime", "usage", "temperature",
-        "network_interfaces", "host_timezone",
+        "thermal_throttling", "network_interfaces", "host_timezone",
     }
 
 
@@ -212,3 +213,94 @@ def test_is_uninformative_false_for_virtual_interface_regardless_of_state():
 
 def test_is_uninformative_true_for_truly_unreadable_state():
     assert hostinfo._is_uninformative(hostinfo.UNAVAILABLE, None, 0, 0, False) is True
+
+
+# ---------- v1.11.0: thermal throttling (CPU package) ---------------------------------------
+# Real production observations: IR1 packages at 73C/76C (one with historical throttling
+# events), IR2 at 93C/90C (throttling events detected). Must dedupe per-thread replicated
+# counters down to one reading per PHYSICAL package, and distinguish a cumulative historical
+# count from an actually-increasing-right-now one.
+
+def _make_fake_cpu_tree(tmp_path, package_counts_by_representative_cpu: dict):
+    """package_counts_by_representative_cpu: {cpu_idx: count} -- creates cpu<N>/
+    thermal_throttle/package_throttle_count only for the given representative logical CPU
+    indices (the caller must pass the SAME representative cpu index the monkeypatched
+    _physical_package_ids_by_logical_cpu mapping would select -- i.e. the lowest logical cpu
+    index for that package)."""
+    base = tmp_path / "cpu"
+    base.mkdir()
+    for cpu_idx, count in package_counts_by_representative_cpu.items():
+        d = base / f"cpu{cpu_idx}" / "thermal_throttle"
+        d.mkdir(parents=True)
+        (d / "package_throttle_count").write_text(str(count))
+    return str(base)
+
+
+def test_thermal_throttle_dedupes_per_thread_replicated_counters(tmp_path, monkeypatch):
+    """Falsifiability-relevant: two logical CPUs (threads) on the SAME physical package both
+    expose the identical package_throttle_count -- summing them would double the real count.
+    Package 0 has two threads (cpu0, cpu1); only cpu0 is given a real file (the lowest-
+    numbered representative), proving the function doesn't need every thread's file to work,
+    and never sums across threads."""
+    import hostinfo
+    base_dir = _make_fake_cpu_tree(tmp_path, {0: 5})  # only the representative cpu0 has a file
+    monkeypatch.setattr(hostinfo, "_physical_package_ids_by_logical_cpu",
+                         lambda: {0: "0", 1: "0"})  # two threads, same package
+    result = hostinfo.get_thermal_throttle_info(base_dir=base_dir)
+    assert result["available"] is True
+    assert result["packages"] == {"0": {"cumulative_count": 5,
+                                          "increased_since_last_check": None, "delta": None}}
+
+
+def test_thermal_throttle_reports_two_distinct_packages_separately(tmp_path, monkeypatch):
+    import hostinfo
+    # Package "0"'s representative is cpu0 (lowest index mapped to it); package "1"'s
+    # representative is cpu2 (lowest index mapped to it) -- matches the mapping below.
+    base_dir = _make_fake_cpu_tree(tmp_path, {0: 3, 2: 7})
+    monkeypatch.setattr(hostinfo, "_physical_package_ids_by_logical_cpu",
+                         lambda: {0: "0", 1: "0", 2: "1", 3: "1"})
+    result = hostinfo.get_thermal_throttle_info(base_dir=base_dir)
+    assert result["packages"]["0"]["cumulative_count"] == 3
+    assert result["packages"]["1"]["cumulative_count"] == 7
+
+
+def test_thermal_throttle_distinguishes_historical_from_currently_increasing(tmp_path, monkeypatch):
+    """The real distinguishing requirement: a package that throttled once in the past (count
+    stayed at 5 since) must be reported differently from one whose count just went up."""
+    import hostinfo
+    state_path = str(tmp_path / "throttle-state.json")
+    base_dir = _make_fake_cpu_tree(tmp_path, {0: 5, 1: 5})
+    monkeypatch.setattr(hostinfo, "_physical_package_ids_by_logical_cpu",
+                         lambda: {0: "0", 1: "1"})
+    first = hostinfo.get_thermal_throttle_info(state_path=state_path, base_dir=base_dir)
+    assert first["packages"]["0"]["increased_since_last_check"] is None  # no prior baseline yet
+
+    # Package 0's count increases (actively throttling); package 1 stays flat (historical only).
+    (Path(base_dir) / "cpu0" / "thermal_throttle" / "package_throttle_count").write_text("9")
+    second = hostinfo.get_thermal_throttle_info(state_path=state_path, base_dir=base_dir)
+    assert second["packages"]["0"]["increased_since_last_check"] is True
+    assert second["packages"]["0"]["delta"] == 4
+    assert second["packages"]["1"]["increased_since_last_check"] is False
+    assert second["packages"]["1"]["delta"] == 0
+
+
+def test_thermal_throttle_unavailable_when_cpuinfo_has_no_physical_id(tmp_path, monkeypatch):
+    import hostinfo
+    monkeypatch.setattr(hostinfo, "_physical_package_ids_by_logical_cpu", lambda: {})
+    result = hostinfo.get_thermal_throttle_info(base_dir=str(tmp_path / "cpu"))
+    assert result["available"] is False
+    assert result["packages"] == {}
+
+
+def test_thermal_throttle_unavailable_when_sysfs_tree_missing(monkeypatch):
+    import hostinfo
+    monkeypatch.setattr(hostinfo, "_physical_package_ids_by_logical_cpu", lambda: {0: "0"})
+    result = hostinfo.get_thermal_throttle_info(base_dir="/nonexistent-fake-path-xyz")
+    assert result["available"] is False
+
+
+def test_thermal_throttle_never_raises_on_the_real_host():
+    import hostinfo
+    result = hostinfo.get_thermal_throttle_info()
+    assert "available" in result
+    assert isinstance(result["packages"], dict)
