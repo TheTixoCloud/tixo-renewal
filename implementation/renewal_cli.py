@@ -1190,6 +1190,16 @@ def cmd_install_upgrade(args):
                   f"{resync['drop_ins_preserved']}")
         if not resync["ok"]:
             print(f"Systemd resync: PROBLEMS: {resync['problems']}")
+    dropin_reconcile = result.get("dropin_reconcile")
+    if dropin_reconcile is not None:
+        if dropin_reconcile["removed"]:
+            print(f"Obsolete drop-in cleanup: removed (now fully superseded by the official "
+                  f"template): {dropin_reconcile['removed']}")
+        if dropin_reconcile["preserved"]:
+            print(f"Obsolete drop-in cleanup: preserved (not a recognized obsolete pattern, "
+                  f"left untouched for manual review): {dropin_reconcile['preserved']}")
+        if not dropin_reconcile["ok"]:
+            print(f"Obsolete drop-in cleanup: PROBLEMS: {dropin_reconcile['problems']}")
     return 0 if result["ok"] else 1
 
 

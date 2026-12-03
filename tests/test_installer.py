@@ -1229,3 +1229,206 @@ def test_install_upgrade_resync_is_a_safe_noop_with_no_prior_activation(cli_env)
     hang because of this."""
     rc = renewal_cli.cmd_install_upgrade(argparse_namespace())
     assert rc == 0
+
+
+# ---------- v1.11.0 stable: idempotent reconciliation of KNOWN obsolete drop-ins -----------
+# Real situation found during IR1/IR2 pre-deployment audit: both nodes carry manually-applied
+# stopgap .d/ drop-ins (bounded lock wait, fixed OnCalendar) from before this release existed.
+# Left in place, they would silently shadow the new base unit's improvements (-E 75,
+# --check-notifier-watchdog) forever. This must positively identify and remove ONLY the exact
+# known-obsolete shapes, and conservatively preserve anything else (including genuine
+# administrator customizations) -- verified here using the REAL content captured from IR1/IR2.
+
+REAL_IR1_MONITOR_LOCKWAIT = (
+    "[Service]\nExecStart=\nExecStart=/usr/bin/flock -w 120 /run/tixo-renewal.lock "
+    "/usr/bin/python3 /opt/tixo-renewal/bin/renewal_cli.py dry-run\n")
+REAL_IR1_APPLY_LOCKWAIT = (
+    "[Service]\nExecStart=\nExecStart=/usr/bin/flock -w 120 /run/tixo-renewal.lock "
+    "/usr/bin/python3 /opt/tixo-renewal/bin/renewal_cli.py apply-due --node self "
+    "--non-interactive\n")
+REAL_IR1_MONITOR_SCHEDULE = (
+    "[Timer]\nOnBootSec=\nOnUnitActiveSec=\nOnCalendar=\nOnCalendar=*-*-* *:0/5:00\n"
+    "AccuracySec=1s\nRandomizedDelaySec=0\n")
+REAL_IR2_PYTHONPATH = '[Service]\nEnvironment="PYTHONPATH=/opt/tixo-renewal/lib"\n'
+
+NEW_MONITOR_SERVICE_CONTENT = (
+    "[Service]\nExecStart=/usr/bin/flock -w 120 -E 75 /run/tixo-renewal.lock "
+    "/usr/bin/python3 /opt/tixo-renewal/bin/renewal_cli.py dry-run --check-notifier-watchdog\n")
+NEW_APPLY_SERVICE_CONTENT = (
+    "[Service]\nExecStart=/usr/bin/flock -w 120 -E 75 /run/tixo-renewal.lock "
+    "/usr/bin/python3 /opt/tixo-renewal/bin/renewal_cli.py apply-due --node self "
+    "--non-interactive\n")
+NEW_MONITOR_TIMER_CONTENT = (
+    "[Timer]\nOnCalendar=*-*-* *:0/5:00\nAccuracySec=1s\nRandomizedDelaySec=0\n")
+
+
+def test_reconcile_removes_the_real_ir1_monitor_lockwait_dropin(tmp_path, monkeypatch):
+    import service_activation as sa
+    dest_dir = tmp_path / "fake-etc-systemd-system"
+    dropin_dir = dest_dir / "virt-renewal-monitor.service.d"
+    dropin_dir.mkdir(parents=True)
+    (dropin_dir / "lock-wait.conf").write_text(REAL_IR1_MONITOR_LOCKWAIT)
+    src_dir = tmp_path / "src"
+    src_dir.mkdir()
+    (src_dir / "virt-renewal-monitor.service").write_text(NEW_MONITOR_SERVICE_CONTENT)
+    monkeypatch.setattr(sa, "SYSTEMD_UNIT_DIR", str(dest_dir))
+    monkeypatch.setattr(sa, "_systemctl", lambda *a, **k: {"ok": True, "stdout": "", "stderr": ""})
+
+    result = sa.reconcile_known_obsolete_dropins(
+        str(src_dir), [("virt-renewal-monitor.service", "virt-renewal-monitor.timer")])
+    assert result["removed"] == ["virt-renewal-monitor.service.d/lock-wait.conf"]
+    assert not (dropin_dir / "lock-wait.conf").exists()
+    assert not dropin_dir.exists()  # now-empty override dir is also tidied up
+
+
+def test_reconcile_removes_the_real_ir1_apply_lockwait_and_schedule_dropins(tmp_path, monkeypatch):
+    import service_activation as sa
+    dest_dir = tmp_path / "fake-etc-systemd-system"
+    (dest_dir / "virt-renewal-apply.service.d").mkdir(parents=True)
+    (dest_dir / "virt-renewal-apply.service.d" / "lock-wait.conf").write_text(REAL_IR1_APPLY_LOCKWAIT)
+    (dest_dir / "virt-renewal-monitor.timer.d").mkdir(parents=True)
+    (dest_dir / "virt-renewal-monitor.timer.d" / "schedule.conf").write_text(REAL_IR1_MONITOR_SCHEDULE)
+    src_dir = tmp_path / "src"
+    src_dir.mkdir()
+    (src_dir / "virt-renewal-apply.service").write_text(NEW_APPLY_SERVICE_CONTENT)
+    (src_dir / "virt-renewal-monitor.timer").write_text(NEW_MONITOR_TIMER_CONTENT)
+    monkeypatch.setattr(sa, "SYSTEMD_UNIT_DIR", str(dest_dir))
+    monkeypatch.setattr(sa, "_systemctl", lambda *a, **k: {"ok": True, "stdout": "", "stderr": ""})
+
+    result = sa.reconcile_known_obsolete_dropins(
+        str(src_dir),
+        [("virt-renewal-monitor.service", "virt-renewal-monitor.timer"), sa.WRITE_CAPABLE_UNIT])
+    assert "virt-renewal-apply.service.d/lock-wait.conf" in result["removed"]
+    assert "virt-renewal-monitor.timer.d/schedule.conf" in result["removed"]
+
+
+def test_reconcile_preserves_the_real_ir2_pythonpath_customization(tmp_path, monkeypatch):
+    """The exact real case: IR2's monitor.service.d/ contains BOTH the obsolete lock-wait.conf
+    AND an unrelated pythonpath.conf administrator customization in the SAME directory --
+    only the former may ever be removed."""
+    import service_activation as sa
+    dest_dir = tmp_path / "fake-etc-systemd-system"
+    dropin_dir = dest_dir / "virt-renewal-monitor.service.d"
+    dropin_dir.mkdir(parents=True)
+    (dropin_dir / "lock-wait.conf").write_text(REAL_IR1_MONITOR_LOCKWAIT)
+    (dropin_dir / "pythonpath.conf").write_text(REAL_IR2_PYTHONPATH)
+    src_dir = tmp_path / "src"
+    src_dir.mkdir()
+    (src_dir / "virt-renewal-monitor.service").write_text(NEW_MONITOR_SERVICE_CONTENT)
+    monkeypatch.setattr(sa, "SYSTEMD_UNIT_DIR", str(dest_dir))
+    monkeypatch.setattr(sa, "_systemctl", lambda *a, **k: {"ok": True, "stdout": "", "stderr": ""})
+
+    result = sa.reconcile_known_obsolete_dropins(
+        str(src_dir), [("virt-renewal-monitor.service", "virt-renewal-monitor.timer")])
+    assert result["removed"] == ["virt-renewal-monitor.service.d/lock-wait.conf"]
+    assert result["preserved"] == ["virt-renewal-monitor.service.d/pythonpath.conf"]
+    assert (dropin_dir / "pythonpath.conf").exists()
+    assert (dropin_dir / "pythonpath.conf").read_text() == REAL_IR2_PYTHONPATH
+    assert dropin_dir.exists()  # NOT removed -- a real file still remains inside
+
+
+def test_reconcile_preserves_a_genuine_customization_with_a_different_timeout_value(tmp_path, monkeypatch):
+    """Falsifiable: a drop-in that LOOKS similar but uses a different, genuinely customized
+    wait value (90s instead of the one real value, 120s, that was ever manually applied) must
+    never be auto-removed -- this proves the matcher isn't overly broad."""
+    import service_activation as sa
+    dest_dir = tmp_path / "fake-etc-systemd-system"
+    dropin_dir = dest_dir / "virt-renewal-monitor.service.d"
+    dropin_dir.mkdir(parents=True)
+    custom = ("[Service]\nExecStart=\nExecStart=/usr/bin/flock -w 90 /run/tixo-renewal.lock "
+              "/usr/bin/python3 /opt/tixo-renewal/bin/renewal_cli.py dry-run\n")
+    (dropin_dir / "lock-wait.conf").write_text(custom)
+    src_dir = tmp_path / "src"
+    src_dir.mkdir()
+    (src_dir / "virt-renewal-monitor.service").write_text(NEW_MONITOR_SERVICE_CONTENT)
+    monkeypatch.setattr(sa, "SYSTEMD_UNIT_DIR", str(dest_dir))
+    monkeypatch.setattr(sa, "_systemctl", lambda *a, **k: {"ok": True, "stdout": "", "stderr": ""})
+
+    result = sa.reconcile_known_obsolete_dropins(
+        str(src_dir), [("virt-renewal-monitor.service", "virt-renewal-monitor.timer")])
+    assert result["removed"] == []
+    assert result["preserved"] == ["virt-renewal-monitor.service.d/lock-wait.conf"]
+    assert custom == (dropin_dir / "lock-wait.conf").read_text()
+
+
+def test_reconcile_preserves_a_schedule_dropin_with_a_different_offset(tmp_path, monkeypatch):
+    import service_activation as sa
+    dest_dir = tmp_path / "fake-etc-systemd-system"
+    dropin_dir = dest_dir / "virt-renewal-monitor.timer.d"
+    dropin_dir.mkdir(parents=True)
+    custom = ("[Timer]\nOnCalendar=\nOnCalendar=*-*-* *:1/5:00\nAccuracySec=1s\n"
+              "RandomizedDelaySec=0\n")
+    (dropin_dir / "schedule.conf").write_text(custom)
+    src_dir = tmp_path / "src"
+    src_dir.mkdir()
+    (src_dir / "virt-renewal-monitor.timer").write_text(NEW_MONITOR_TIMER_CONTENT)
+    monkeypatch.setattr(sa, "SYSTEMD_UNIT_DIR", str(dest_dir))
+    monkeypatch.setattr(sa, "_systemctl", lambda *a, **k: {"ok": True, "stdout": "", "stderr": ""})
+
+    result = sa.reconcile_known_obsolete_dropins(
+        str(src_dir), [("virt-renewal-monitor.service", "virt-renewal-monitor.timer")])
+    assert result["removed"] == []
+    assert result["preserved"] == ["virt-renewal-monitor.timer.d/schedule.conf"]
+
+
+def test_reconcile_is_idempotent_second_run_finds_nothing_left(tmp_path, monkeypatch):
+    import service_activation as sa
+    dest_dir = tmp_path / "fake-etc-systemd-system"
+    dropin_dir = dest_dir / "virt-renewal-monitor.service.d"
+    dropin_dir.mkdir(parents=True)
+    (dropin_dir / "lock-wait.conf").write_text(REAL_IR1_MONITOR_LOCKWAIT)
+    src_dir = tmp_path / "src"
+    src_dir.mkdir()
+    (src_dir / "virt-renewal-monitor.service").write_text(NEW_MONITOR_SERVICE_CONTENT)
+    monkeypatch.setattr(sa, "SYSTEMD_UNIT_DIR", str(dest_dir))
+    monkeypatch.setattr(sa, "_systemctl", lambda *a, **k: {"ok": True, "stdout": "", "stderr": ""})
+
+    pairs = [("virt-renewal-monitor.service", "virt-renewal-monitor.timer")]
+    first = sa.reconcile_known_obsolete_dropins(str(src_dir), pairs)
+    second = sa.reconcile_known_obsolete_dropins(str(src_dir), pairs)
+    assert first["removed"] == ["virt-renewal-monitor.service.d/lock-wait.conf"]
+    assert second["removed"] == []
+    assert second["preserved"] == []
+    assert second["ok"] is True
+
+
+def test_reconcile_safe_noop_when_no_dropin_directory_exists(tmp_path, monkeypatch):
+    import service_activation as sa
+    dest_dir = tmp_path / "fake-etc-systemd-system"
+    dest_dir.mkdir()
+    src_dir = tmp_path / "src"
+    src_dir.mkdir()
+    monkeypatch.setattr(sa, "SYSTEMD_UNIT_DIR", str(dest_dir))
+    calls = []
+    monkeypatch.setattr(sa, "_systemctl", lambda *a, **k: calls.append(a) or
+                         {"ok": True, "stdout": "", "stderr": ""})
+    result = sa.reconcile_known_obsolete_dropins(
+        str(src_dir), [("virt-renewal-monitor.service", "virt-renewal-monitor.timer")])
+    assert result == {"ok": True, "removed": [], "preserved": [], "problems": []}
+    assert calls == []  # no daemon-reload when nothing was removed
+
+
+def test_install_upgrade_wires_in_dropin_reconciliation_end_to_end(cli_env, monkeypatch):
+    """End-to-end: install-upgrade, with an already-activated monitor timer carrying the
+    real obsolete drop-in, both resyncs the base unit AND removes the now-redundant
+    drop-in -- exactly the real IR1/IR2 pre-deployment situation."""
+    renewal_cli.cmd_install(argparse_namespace())
+    import service_activation as sa
+    disposable = str(Path(cli_env["state_dir"]).parent / "fake-etc-systemd-system")
+    os.makedirs(disposable)
+    _write_fake_unit(Path(disposable) / "virt-renewal-monitor.service", "# OLD\n")
+    _write_fake_unit(Path(disposable) / "virt-renewal-monitor.timer", "# OLD\n")
+    dropin_dir = Path(disposable) / "virt-renewal-monitor.service.d"
+    dropin_dir.mkdir()
+    (dropin_dir / "lock-wait.conf").write_text(REAL_IR1_MONITOR_LOCKWAIT)
+    monkeypatch.setattr(sa, "SYSTEMD_UNIT_DIR", disposable)
+    monkeypatch.setattr(sa, "_systemctl",
+                         lambda *a, **k: {"ok": True, "stdout": "enabled" if a[0] == "is-enabled" else "",
+                                          "stderr": ""})
+
+    rc = renewal_cli.cmd_install_upgrade(argparse_namespace())
+    assert rc == 0
+    assert not (dropin_dir / "lock-wait.conf").exists()
+    new_service_content = (Path(disposable) / "virt-renewal-monitor.service").read_text()
+    assert "-E 75" in new_service_content
+    assert "--check-notifier-watchdog" in new_service_content

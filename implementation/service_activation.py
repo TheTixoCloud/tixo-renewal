@@ -37,8 +37,10 @@ SAFETY, EXPLICIT:
 from __future__ import annotations
 
 import os
+import re
 import shutil
 import subprocess
+from pathlib import Path
 
 SYSTEMD_UNIT_DIR = "/etc/systemd/system"
 
@@ -216,6 +218,163 @@ def resync_activated_units(systemd_src_dir: str, unit_pairs, restart: bool = Tru
                     f"failed to restart {timer} after refresh: {restart_result['stderr']!r}")
             else:
                 report["restarted"].append(timer)
+
+    return report
+
+
+# ---------- v1.11.0 stable: idempotent reconciliation of KNOWN obsolete drop-ins ------------
+#
+# Real situation found during IR1/IR2 pre-deployment audit: both nodes already carry manually
+# -applied `.d/` drop-in overrides that were the STOPGAP fix for the exact bugs this release
+# now fixes properly in the base unit template (bounded lock wait, fixed OnCalendar
+# scheduling) -- applied before the official release existed. Left in place, these drop-ins
+# SILENTLY SHADOW the new base unit's ExecStart (missing `-E 75`/`--check-notifier-watchdog`),
+# which would make this release's lock-conflict watchdog detection never actually fire even
+# though the upgrade reports success. This reconciles ONLY the exact, recognized obsolete
+# patterns and is conservative by construction: anything that doesn't match byte-for-byte
+# against a known-obsolete shape (wrong keys, extra settings, different command, etc.) is
+# left completely untouched and reported as a conflict for a human to review -- this function
+# NEVER guesses and NEVER deletes anything it cannot positively identify.
+
+
+def _parse_systemd_directive_overrides(content: str) -> dict:
+    """Parses a drop-in file's directive assignments respecting systemd's reset-then-
+    reassign convention (`KEY=` with no value clears any earlier assignment of KEY within
+    this same file; a later `KEY=value` sets it again) -- NOT a full systemd unit-file
+    parser, just enough to answer 'what is the effective final value of each key this file
+    sets'. Returns {key: value_or_None} -- None means 'explicitly cleared, no replacement
+    value given in this file' (e.g. a bare `OnBootSec=` reset with no later reassignment)."""
+    result = {}
+    for raw_line in content.splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith("#") or line.startswith(";") or line.startswith("["):
+            continue
+        if "=" not in line:
+            continue
+        key, _, value = line.partition("=")
+        key = key.strip()
+        value = value.strip()
+        result[key] = value or None
+    return result
+
+
+# Only a bare ExecStart override using a bounded-wait flock invocation of EXACTLY the
+# monitor's or apply's own ExecStart shape (any flags/order AFTER the fixed prefix are
+# tolerated, since the new base is always a strict superset -- extra safety flags like
+# `-E 75`/`--check-notifier-watchdog` are improvements the old drop-in simply lacked, never
+# a removal of anything the drop-in provided).
+# The EXACT wait value (120) matches LOCK_WAIT_TIMEOUT_SECONDS, the one real value that was
+# ever manually applied to production -- deliberately not `\d+` (which would also match a
+# genuine administrator customization like `-w 90`, wrongly treating a real customization as
+# obsolete just because it shares the same general shape).
+_OBSOLETE_LOCK_WAIT_EXECSTART_RE = {
+    "virt-renewal-monitor.service": re.compile(
+        r"^/usr/bin/flock -w 120 \S+ \S*python3?\S* \S*renewal_cli\.py dry-run(\s|$)"),
+    "virt-renewal-apply.service": re.compile(
+        r"^/usr/bin/flock -w 120 \S+ \S*python3?\S* \S*renewal_cli\.py apply-due(\s|$)"),
+}
+_NEW_BASE_LOCK_WAIT_EXECSTART_RE = re.compile(r"^/usr/bin/flock -w \d+ -E \d+ ")
+
+# Only a schedule-only override (OnCalendar/AccuracySec/RandomizedDelaySec, plus resetting
+# the old OnBootSec/OnUnitActiveSec keys to nothing) is ever considered for removal, and
+# only if its OnCalendar/AccuracySec/RandomizedDelaySec values are IDENTICAL to what the new
+# base timer unit already provides natively.
+_SCHEDULE_DROPIN_ALLOWED_KEYS = {"OnBootSec", "OnUnitActiveSec", "OnCalendar", "AccuracySec",
+                                  "RandomizedDelaySec"}
+
+
+def _classify_dropin_file(dropin_path: str, unit_name: str, new_unit_content: str) -> str:
+    """Returns 'remove' (positively identified as a known-obsolete stopgap, now fully
+    superseded), or 'preserve' (anything else at all -- unrecognized content, a genuine
+    customization, or a parse that doesn't exactly match a known pattern). Never raises;
+    any error is treated as 'preserve' (fail safe -- never delete on uncertainty)."""
+    try:
+        content = Path(dropin_path).read_text()
+    except OSError:
+        return "preserve"
+
+    directives = _parse_systemd_directive_overrides(content)
+    new_directives = _parse_systemd_directive_overrides(new_unit_content)
+
+    # Case 1: a lock-wait ExecStart override.
+    if set(directives.keys()) == {"ExecStart"}:
+        exec_value = directives.get("ExecStart")
+        pattern = _OBSOLETE_LOCK_WAIT_EXECSTART_RE.get(unit_name)
+        if (pattern and exec_value and pattern.match(exec_value)
+                and new_directives.get("ExecStart")
+                and _NEW_BASE_LOCK_WAIT_EXECSTART_RE.match(new_directives["ExecStart"])):
+            return "remove"
+        return "preserve"
+
+    # Case 2: a schedule-only override.
+    if directives and set(directives.keys()) <= _SCHEDULE_DROPIN_ALLOWED_KEYS:
+        for key in ("OnCalendar", "AccuracySec", "RandomizedDelaySec"):
+            dropin_value = directives.get(key)
+            new_value = new_directives.get(key)
+            if dropin_value is None:
+                continue  # this drop-in doesn't set this key at all -- nothing to compare
+            if dropin_value != new_value:
+                return "preserve"  # any mismatch at all -- never assume it's safe
+        if directives.get("OnCalendar") is not None:
+            return "remove"
+        return "preserve"  # a schedule drop-in that never actually sets OnCalendar -- unclear intent
+
+    return "preserve"  # anything else (unrecognized keys, multiple concerns, etc.)
+
+
+def reconcile_known_obsolete_dropins(systemd_src_dir: str, unit_pairs) -> dict:
+    """Idempotent: for each (service, timer) pair, inspects every file directly inside
+    `<SYSTEMD_UNIT_DIR>/<unit>.d/` (if the directory exists) and removes ONLY the files
+    positively identified by `_classify_dropin_file` as a known-obsolete stopgap now fully
+    superseded by the regenerated base unit in `systemd_src_dir`. Every other file --
+    unrecognized content, a different filename, a genuine administrator customization like
+    a PYTHONPATH override -- is left completely untouched and reported under 'preserved'.
+    If removing a file empties its `.d/` directory, the now-empty directory is also removed
+    (an empty override directory is otherwise a zero-content no-op, this is purely tidiness,
+    never required for correctness). Runs ONE daemon-reload if anything was actually removed.
+    Never raises for an expected failure; every problem is reported, every OTHER unit is
+    still attempted."""
+    report = {"ok": True, "removed": [], "preserved": [], "problems": []}
+    any_removed = False
+
+    for service, timer in unit_pairs:
+        for unit_name in (service, timer):
+            dropin_dir = os.path.join(SYSTEMD_UNIT_DIR, unit_name + ".d")
+            if not os.path.isdir(dropin_dir):
+                continue
+            new_unit_path = os.path.join(systemd_src_dir, unit_name)
+            try:
+                new_unit_content = Path(new_unit_path).read_text() if os.path.exists(new_unit_path) else ""
+            except OSError:
+                new_unit_content = ""
+
+            for fname in sorted(os.listdir(dropin_dir)):
+                fpath = os.path.join(dropin_dir, fname)
+                if not os.path.isfile(fpath):
+                    continue
+                verdict = _classify_dropin_file(fpath, unit_name, new_unit_content)
+                if verdict == "remove":
+                    try:
+                        os.remove(fpath)
+                        report["removed"].append(f"{unit_name}.d/{fname}")
+                        any_removed = True
+                    except OSError as e:
+                        report["ok"] = False
+                        report["problems"].append(f"failed to remove {unit_name}.d/{fname}: {e}")
+                else:
+                    report["preserved"].append(f"{unit_name}.d/{fname}")
+
+            try:
+                if os.path.isdir(dropin_dir) and not os.listdir(dropin_dir):
+                    os.rmdir(dropin_dir)
+            except OSError:
+                pass  # tidiness only -- never a problem if this doesn't succeed
+
+    if any_removed:
+        reload_result = _systemctl("daemon-reload")
+        if not reload_result["ok"]:
+            report["ok"] = False
+            report["problems"].append(f"systemctl daemon-reload failed: {reload_result['stderr']!r}")
 
     return report
 

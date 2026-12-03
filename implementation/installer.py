@@ -427,12 +427,33 @@ def upgrade(config_dir: str, state_dir: str, backup_root: str) -> dict:
         renewal_cli.CONFIG_DIR, renewal_cli.STATE_DIR = prev_config_dir, prev_state_dir
 
     systemd_resync = None
+    dropin_reconcile = None
     if shutil.which("systemctl"):
         import service_activation as sa
         all_owned_pairs = list(sa.CORE_READONLY_UNITS) + [sa.WRITE_CAPABLE_UNIT]
         systemd_resync = sa.resync_activated_units(systemd_out_dir, all_owned_pairs)
 
-    return {"ok": rc in (0, None), "backup": backup_path, "systemd_resync": systemd_resync}
+        # v1.11.0 stable: idempotent, conservative cleanup of KNOWN obsolete drop-ins (see
+        # reconcile_known_obsolete_dropins's docstring -- real situation found during IR1/IR2
+        # pre-deployment audit: manually-applied stopgap drop-ins from before this release
+        # existed would otherwise silently shadow the new base unit's improvements forever).
+        # Run AFTER resync so the comparison is always against the freshly-refreshed base
+        # unit content. Never deletes anything it cannot positively identify.
+        dropin_reconcile = sa.reconcile_known_obsolete_dropins(systemd_out_dir, all_owned_pairs)
+        if dropin_reconcile["removed"]:
+            # Removing a shadowing drop-in changes the EFFECTIVE config immediately via the
+            # daemon-reload reconcile_known_obsolete_dropins already performed, but the
+            # already-restarted timer from resync above was restarted BEFORE this cleanup --
+            # restart again (only for a unit that was actually running and had something
+            # removed) so the running process reflects the truly final config right away,
+            # never waiting for its next natural tick.
+            affected_units = {name.split(".d/")[0] for name in dropin_reconcile["removed"]}
+            for service, timer in all_owned_pairs:
+                if (service in affected_units or timer in affected_units) and timer in systemd_resync["restarted"]:
+                    sa._systemctl("restart", timer)
+
+    return {"ok": rc in (0, None), "backup": backup_path, "systemd_resync": systemd_resync,
+            "dropin_reconcile": dropin_reconcile}
 
 
 def repair(config_dir: str, state_dir: str, backup_root: str) -> dict:
