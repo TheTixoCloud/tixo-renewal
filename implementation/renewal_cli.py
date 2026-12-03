@@ -1159,13 +1159,37 @@ def cmd_install_detect(args):
 
 
 def cmd_install_upgrade(args):
-    """Backs up config/state first, then re-runs the idempotent install steps and
-    regenerates every systemd unit template. Never overwrites an existing nodes.json/
-    policy.json -- preserves all existing Virtualizor renewal configuration."""
+    """Backs up config/state first, then re-runs the idempotent install steps, regenerates
+    every systemd unit template, AND automatically reconciles any already-activated unit in
+    real systemd (v1.11.0-rc.2 -- see service_activation.resync_activated_units's docstring:
+    never activates anything new, never re-enables something an administrator deliberately
+    disabled, never touches a drop-in override). No manual `cp .../systemd/*` step is needed
+    for an already-running install to pick up a template change. Never overwrites an
+    existing nodes.json/policy.json -- preserves all existing Virtualizor renewal
+    configuration."""
     import installer as inst
     result = inst.upgrade(CONFIG_DIR, STATE_DIR, BACKUP_DIR)
     print(f"Upgrade {'succeeded' if result['ok'] else 'FAILED'}.")
     print(f"Pre-upgrade backup: {result['backup']}")
+    resync = result.get("systemd_resync")
+    if resync is None:
+        print("Systemd resync: skipped (systemctl not available on this host).")
+    else:
+        if resync["refreshed"]:
+            print(f"Systemd resync: refreshed {resync['refreshed']}")
+        if resync["restarted"]:
+            print(f"Systemd resync: restarted {resync['restarted']} with the new unit content.")
+        if resync["skipped_intentionally_disabled"]:
+            print(f"Systemd resync: left disabled as-is (never re-enabled): "
+                  f"{resync['skipped_intentionally_disabled']}")
+        if resync["skipped_not_previously_activated"]:
+            print(f"Systemd resync: not previously activated, still requires an explicit "
+                  f"first activation: {resync['skipped_not_previously_activated']}")
+        if resync["drop_ins_preserved"]:
+            print(f"Systemd resync: administrator drop-in override(s) left untouched: "
+                  f"{resync['drop_ins_preserved']}")
+        if not resync["ok"]:
+            print(f"Systemd resync: PROBLEMS: {resync['problems']}")
     return 0 if result["ok"] else 1
 
 

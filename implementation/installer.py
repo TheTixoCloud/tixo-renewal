@@ -403,7 +403,17 @@ def upgrade(config_dir: str, state_dir: str, backup_root: str) -> dict:
     itself idempotent -- CREATE TABLE IF NOT EXISTS, write-default-only-if-absent), then
     regenerates every systemd unit template. Never overwrites an existing nodes.json/
     policy.json -- those are exactly the "existing Virtualizor renewal configuration" this
-    is required to preserve."""
+    is required to preserve.
+
+    v1.11.0-rc.2: also AUTOMATICALLY reconciles any unit that is ALREADY activated in real
+    systemd (see service_activation.resync_activated_units's docstring for the exact safety
+    guarantees -- never activates anything new, never re-enables something an administrator
+    deliberately disabled, never touches a drop-in override, restarts only what was already
+    enabled). This is what removes the previous manual `cp .../systemd/*.{service,timer}
+    /etc/systemd/system/` requirement for every release that changes a template. A host with
+    no systemd (or where this process isn't root) simply reports the resync as unavailable/
+    failed in the returned dict -- it never blocks or fails the rest of the upgrade, which
+    has already fully succeeded by this point regardless."""
     backup_path = backup_before_change(config_dir, state_dir, backup_root, label="pre-upgrade")
 
     import renewal_cli
@@ -412,10 +422,17 @@ def upgrade(config_dir: str, state_dir: str, backup_root: str) -> dict:
     renewal_cli.CONFIG_DIR, renewal_cli.STATE_DIR = config_dir, state_dir
     try:
         rc = renewal_cli.cmd_install(argparse.Namespace())
+        systemd_out_dir = renewal_cli.SYSTEMD_OUT_DIR
     finally:
         renewal_cli.CONFIG_DIR, renewal_cli.STATE_DIR = prev_config_dir, prev_state_dir
 
-    return {"ok": rc in (0, None), "backup": backup_path}
+    systemd_resync = None
+    if shutil.which("systemctl"):
+        import service_activation as sa
+        all_owned_pairs = list(sa.CORE_READONLY_UNITS) + [sa.WRITE_CAPABLE_UNIT]
+        systemd_resync = sa.resync_activated_units(systemd_out_dir, all_owned_pairs)
+
+    return {"ok": rc in (0, None), "backup": backup_path, "systemd_resync": systemd_resync}
 
 
 def repair(config_dir: str, state_dir: str, backup_root: str) -> dict:

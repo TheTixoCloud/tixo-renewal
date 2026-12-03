@@ -8,6 +8,7 @@ import stat
 import subprocess
 import sys
 from decimal import Decimal
+from pathlib import Path
 
 import pytest
 
@@ -982,3 +983,249 @@ def test_install_rollback_unaffected_when_no_replay_risk_exists(cli_env):
                                                        cli_env["backup_dir"], label="routine")
     result = installer.rollback(archive, cli_env["config_dir"], cli_env["state_dir"])
     assert result["restored_databases"] or result["restored_config"]
+
+
+# ---------- v1.11.0-rc.2: automated systemd upgrade reconciliation -------------------------
+# Real operator friction this closes: every release that changes a systemd unit template
+# (e.g. the fixed-scheduling/bounded-lock fix earlier in v1.11.0) previously required an
+# administrator to manually `cp` the regenerated files into /etc/systemd/system and restart
+# them by hand. install-upgrade must now do this automatically for anything ALREADY
+# activated, while never activating something new, never re-enabling something an
+# administrator deliberately disabled, and never touching a drop-in override.
+
+def _write_fake_unit(path, content="# fake unit\n"):
+    path.write_text(content)
+
+
+def test_resync_refreshes_and_restarts_an_already_enabled_timer(monkeypatch, tmp_path):
+    import service_activation as sa
+    src_dir = tmp_path / "src"
+    src_dir.mkdir()
+    dest_dir = tmp_path / "fake-etc-systemd-system"
+    dest_dir.mkdir()
+    _write_fake_unit(src_dir / "virt-renewal-monitor.service", "# NEW content\n")
+    _write_fake_unit(src_dir / "virt-renewal-monitor.timer", "# NEW content\n")
+    _write_fake_unit(dest_dir / "virt-renewal-monitor.service", "# OLD content\n")
+    _write_fake_unit(dest_dir / "virt-renewal-monitor.timer", "# OLD content\n")
+    monkeypatch.setattr(sa, "SYSTEMD_UNIT_DIR", str(dest_dir))
+
+    calls = []
+    def fake_systemctl(*a, **k):
+        calls.append(a)
+        if a[0] == "is-enabled":
+            return {"ok": True, "stdout": "enabled", "stderr": ""}
+        return {"ok": True, "stdout": "", "stderr": ""}
+    monkeypatch.setattr(sa, "_systemctl", fake_systemctl)
+
+    result = sa.resync_activated_units(str(src_dir), [("virt-renewal-monitor.service",
+                                                          "virt-renewal-monitor.timer")])
+    assert result["ok"] is True
+    assert "virt-renewal-monitor.timer" in result["refreshed"]
+    assert "virt-renewal-monitor.timer" in result["restarted"]
+    assert (dest_dir / "virt-renewal-monitor.timer").read_text() == "# NEW content\n"
+    assert ("restart", "virt-renewal-monitor.timer") in calls
+    assert ("daemon-reload",) in calls
+
+
+def test_resync_never_activates_a_unit_that_was_never_previously_installed(monkeypatch, tmp_path):
+    """The core safety guarantee: a unit that was NEVER installed (operator never activated
+    it) must be left completely untouched -- this is never a new-activation mechanism."""
+    import service_activation as sa
+    src_dir = tmp_path / "src"
+    src_dir.mkdir()
+    dest_dir = tmp_path / "fake-etc-systemd-system"
+    dest_dir.mkdir()  # empty -- nothing was ever activated
+    _write_fake_unit(src_dir / "virt-renewal-monitor.service")
+    _write_fake_unit(src_dir / "virt-renewal-monitor.timer")
+    monkeypatch.setattr(sa, "SYSTEMD_UNIT_DIR", str(dest_dir))
+
+    calls = []
+    monkeypatch.setattr(sa, "_systemctl", lambda *a, **k: calls.append(a) or
+                         {"ok": True, "stdout": "", "stderr": ""})
+
+    result = sa.resync_activated_units(str(src_dir), [("virt-renewal-monitor.service",
+                                                          "virt-renewal-monitor.timer")])
+    assert result["skipped_not_previously_activated"] == ["virt-renewal-monitor.timer"]
+    assert result["refreshed"] == []
+    assert result["restarted"] == []
+    assert calls == []  # NOT EVEN daemon-reload -- zero systemctl calls for a no-op resync
+    assert not os.path.exists(dest_dir / "virt-renewal-monitor.service")
+
+
+def test_resync_never_re_enables_a_timer_an_administrator_deliberately_disabled(monkeypatch, tmp_path):
+    """Preserve intentional administrator state: a timer that is currently DISABLED (the
+    administrator's deliberate choice, or it stayed disabled since a fresh install) must
+    have its content refreshed (so it's correct whenever re-enabled) but must NEVER be
+    restarted/enabled by an upgrade."""
+    import service_activation as sa
+    src_dir = tmp_path / "src"
+    src_dir.mkdir()
+    dest_dir = tmp_path / "fake-etc-systemd-system"
+    dest_dir.mkdir()
+    _write_fake_unit(src_dir / "virt-renewal-hostnet-sync.service", "# NEW\n")
+    _write_fake_unit(src_dir / "virt-renewal-hostnet-sync.timer", "# NEW\n")
+    _write_fake_unit(dest_dir / "virt-renewal-hostnet-sync.service", "# OLD\n")
+    _write_fake_unit(dest_dir / "virt-renewal-hostnet-sync.timer", "# OLD\n")
+    monkeypatch.setattr(sa, "SYSTEMD_UNIT_DIR", str(dest_dir))
+
+    calls = []
+    def fake_systemctl(*a, **k):
+        calls.append(a)
+        if a[0] == "is-enabled":
+            return {"ok": False, "stdout": "disabled", "stderr": ""}
+        return {"ok": True, "stdout": "", "stderr": ""}
+    monkeypatch.setattr(sa, "_systemctl", fake_systemctl)
+
+    result = sa.resync_activated_units(str(src_dir), [("virt-renewal-hostnet-sync.service",
+                                                          "virt-renewal-hostnet-sync.timer")])
+    assert result["skipped_intentionally_disabled"] == ["virt-renewal-hostnet-sync.timer"]
+    assert "virt-renewal-hostnet-sync.timer" in result["refreshed"]  # content still refreshed
+    assert result["restarted"] == []  # but never restarted/enabled
+    assert (dest_dir / "virt-renewal-hostnet-sync.timer").read_text() == "# NEW\n"
+    assert ("restart", "virt-renewal-hostnet-sync.timer") not in calls
+    assert ("enable", "--now", "virt-renewal-hostnet-sync.timer") not in calls
+
+
+def test_resync_never_touches_an_administrator_drop_in_override(monkeypatch, tmp_path):
+    import service_activation as sa
+    src_dir = tmp_path / "src"
+    src_dir.mkdir()
+    dest_dir = tmp_path / "fake-etc-systemd-system"
+    dest_dir.mkdir()
+    _write_fake_unit(src_dir / "virt-renewal-monitor.service")
+    _write_fake_unit(src_dir / "virt-renewal-monitor.timer")
+    _write_fake_unit(dest_dir / "virt-renewal-monitor.service")
+    _write_fake_unit(dest_dir / "virt-renewal-monitor.timer")
+    drop_in_dir = dest_dir / "virt-renewal-monitor.timer.d"
+    drop_in_dir.mkdir()
+    override_file = drop_in_dir / "override.conf"
+    override_file.write_text("[Timer]\nRandomizedDelaySec=30\n")  # administrator's own customization
+    monkeypatch.setattr(sa, "SYSTEMD_UNIT_DIR", str(dest_dir))
+    monkeypatch.setattr(sa, "_systemctl",
+                         lambda *a, **k: {"ok": True, "stdout": "enabled" if a[0] == "is-enabled" else "",
+                                          "stderr": ""})
+
+    result = sa.resync_activated_units(str(src_dir), [("virt-renewal-monitor.service",
+                                                          "virt-renewal-monitor.timer")])
+    assert "virt-renewal-monitor.timer.d" in result["drop_ins_preserved"]
+    assert override_file.read_text() == "[Timer]\nRandomizedDelaySec=30\n"  # completely untouched
+
+
+def test_resync_is_atomic_never_leaves_a_tmp_file_behind(monkeypatch, tmp_path):
+    import service_activation as sa
+    src_dir = tmp_path / "src"
+    src_dir.mkdir()
+    dest_dir = tmp_path / "fake-etc-systemd-system"
+    dest_dir.mkdir()
+    _write_fake_unit(src_dir / "virt-renewal-apply.service")
+    _write_fake_unit(src_dir / "virt-renewal-apply.timer")
+    _write_fake_unit(dest_dir / "virt-renewal-apply.service")
+    _write_fake_unit(dest_dir / "virt-renewal-apply.timer")
+    monkeypatch.setattr(sa, "SYSTEMD_UNIT_DIR", str(dest_dir))
+    monkeypatch.setattr(sa, "_systemctl",
+                         lambda *a, **k: {"ok": True, "stdout": "enabled" if a[0] == "is-enabled" else "",
+                                          "stderr": ""})
+    sa.resync_activated_units(str(src_dir), [sa.WRITE_CAPABLE_UNIT])
+    assert not any(f.endswith(".tmp") for f in os.listdir(dest_dir))
+
+
+def test_resync_write_capable_unit_never_restarts_if_never_previously_enabled(monkeypatch, tmp_path):
+    """The write-capable apply timer must never be a NEW capability granted by an upgrade --
+    confirmed here via the same general mechanism (never-previously-installed -> skip)."""
+    import service_activation as sa
+    src_dir = tmp_path / "src"
+    src_dir.mkdir()
+    dest_dir = tmp_path / "fake-etc-systemd-system"
+    dest_dir.mkdir()  # apply.timer was never installed -- auto-renewal never authorized
+    _write_fake_unit(src_dir / "virt-renewal-apply.service")
+    _write_fake_unit(src_dir / "virt-renewal-apply.timer")
+    monkeypatch.setattr(sa, "SYSTEMD_UNIT_DIR", str(dest_dir))
+    calls = []
+    monkeypatch.setattr(sa, "_systemctl", lambda *a, **k: calls.append(a) or
+                         {"ok": True, "stdout": "", "stderr": ""})
+
+    result = sa.resync_activated_units(str(src_dir), [sa.WRITE_CAPABLE_UNIT])
+    assert result["skipped_not_previously_activated"] == ["virt-renewal-apply.timer"]
+    assert calls == []
+
+
+def test_resync_one_unit_failure_never_blocks_other_units(monkeypatch, tmp_path):
+    import service_activation as sa
+    src_dir = tmp_path / "src"
+    src_dir.mkdir()
+    dest_dir = tmp_path / "fake-etc-systemd-system"
+    dest_dir.mkdir()
+    # Monitor: source file missing (simulates a generation problem) -- must be reported,
+    # never crash the whole resync.
+    _write_fake_unit(dest_dir / "virt-renewal-monitor.service")
+    _write_fake_unit(dest_dir / "virt-renewal-monitor.timer")
+    # Apply: fully present on both sides -- must still succeed independently.
+    _write_fake_unit(src_dir / "virt-renewal-apply.service")
+    _write_fake_unit(src_dir / "virt-renewal-apply.timer")
+    _write_fake_unit(dest_dir / "virt-renewal-apply.service")
+    _write_fake_unit(dest_dir / "virt-renewal-apply.timer")
+    monkeypatch.setattr(sa, "SYSTEMD_UNIT_DIR", str(dest_dir))
+    monkeypatch.setattr(sa, "_systemctl",
+                         lambda *a, **k: {"ok": True, "stdout": "enabled" if a[0] == "is-enabled" else "",
+                                          "stderr": ""})
+
+    result = sa.resync_activated_units(
+        str(src_dir),
+        [("virt-renewal-monitor.service", "virt-renewal-monitor.timer"), sa.WRITE_CAPABLE_UNIT])
+    assert result["ok"] is False
+    assert any("missing generated unit file" in p for p in result["problems"])
+    assert "virt-renewal-apply.timer" in result["restarted"]  # the OTHER unit still succeeded
+
+
+def test_resync_reports_a_daemon_reload_failure(monkeypatch, tmp_path):
+    import service_activation as sa
+    src_dir = tmp_path / "src"
+    src_dir.mkdir()
+    dest_dir = tmp_path / "fake-etc-systemd-system"
+    dest_dir.mkdir()
+    _write_fake_unit(src_dir / "virt-renewal-monitor.service")
+    _write_fake_unit(src_dir / "virt-renewal-monitor.timer")
+    _write_fake_unit(dest_dir / "virt-renewal-monitor.service")
+    _write_fake_unit(dest_dir / "virt-renewal-monitor.timer")
+    monkeypatch.setattr(sa, "SYSTEMD_UNIT_DIR", str(dest_dir))
+    monkeypatch.setattr(sa, "_systemctl",
+                         lambda *a, **k: {"ok": False, "stdout": "", "stderr": "dbus unavailable"}
+                         if a[0] == "daemon-reload" else {"ok": True, "stdout": "enabled", "stderr": ""})
+
+    result = sa.resync_activated_units(str(src_dir), [("virt-renewal-monitor.service",
+                                                          "virt-renewal-monitor.timer")])
+    assert result["ok"] is False
+    assert any("daemon-reload" in p for p in result["problems"])
+    assert result["restarted"] == []  # never attempted a restart after a failed reload
+
+
+# ---------- install-upgrade end-to-end: automated resync wired in, no manual copy needed ----
+
+def test_install_upgrade_automatically_resyncs_an_already_activated_core_timer(cli_env, monkeypatch):
+    """End-to-end proof that `install-upgrade` no longer requires a manual systemd copy
+    step for an install that was already activated -- this is the exact real operator
+    friction the user asked to be eliminated."""
+    renewal_cli.cmd_install(argparse_namespace())
+    import service_activation as sa
+    disposable = str(cli_env["state_dir"]) + "-fake-etc-systemd-system"
+    os.makedirs(disposable)
+    _write_fake_unit(Path(disposable) / "virt-renewal-monitor.service", "# OLD\n")
+    _write_fake_unit(Path(disposable) / "virt-renewal-monitor.timer", "# OLD\n")
+    monkeypatch.setattr(sa, "SYSTEMD_UNIT_DIR", disposable)
+    monkeypatch.setattr(sa, "_systemctl",
+                         lambda *a, **k: {"ok": True, "stdout": "enabled" if a[0] == "is-enabled" else "",
+                                          "stderr": ""})
+
+    rc = renewal_cli.cmd_install_upgrade(argparse_namespace())
+    assert rc == 0
+    new_content = (Path(disposable) / "virt-renewal-monitor.timer").read_text()
+    assert "OnCalendar=*-*-* *:0/5:00" in new_content  # the NEW fixed-schedule template
+
+
+def test_install_upgrade_resync_is_a_safe_noop_with_no_prior_activation(cli_env):
+    """Default test environment: nothing was ever activated in real systemd (SYSTEMD_UNIT_DIR
+    points at the real host's /etc/systemd/system, which has nothing named virt-renewal-*
+    -- confirmed separately via manual host inspection). install-upgrade must not fail or
+    hang because of this."""
+    rc = renewal_cli.cmd_install_upgrade(argparse_namespace())
+    assert rc == 0

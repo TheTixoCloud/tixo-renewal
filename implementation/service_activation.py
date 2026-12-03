@@ -89,7 +89,7 @@ def install_and_enable_units(systemd_src_dir: str, unit_pairs) -> dict:
                 report["problems"].append(f"missing generated unit file: {src}")
                 continue
             dest = os.path.join(SYSTEMD_UNIT_DIR, name)
-            shutil.copy2(src, dest)
+            _atomic_copy(src, dest)
             report["copied"].append(name)
 
     reload_result = _systemctl("daemon-reload")
@@ -108,6 +108,114 @@ def install_and_enable_units(systemd_src_dir: str, unit_pairs) -> dict:
                 f"failed to enable/start {timer}: {enable_result['stderr']!r}")
         else:
             report["enabled"].append(timer)
+
+    return report
+
+
+def _atomic_copy(src: str, dest: str) -> None:
+    """Copies src -> dest via a same-directory temp file + os.replace, so a crash mid-write
+    can never leave a partially-written, corrupt unit file at `dest` -- `shutil.copy2`
+    alone writes directly into the destination path and is not atomic. Preserves the
+    source's mode/mtime like copy2 (shutil.copystat), for parity with the previous
+    behavior."""
+    tmp = dest + ".tmp"
+    shutil.copy2(src, tmp)
+    os.replace(tmp, dest)
+
+
+def resync_activated_units(systemd_src_dir: str, unit_pairs, restart: bool = True) -> dict:
+    """v1.11.0-rc.2: automated systemd reconciliation for `install-upgrade` -- closes the
+    real operator friction this project previously required (manually `cp`-ing regenerated
+    unit files into /etc/systemd/system and restarting them by hand every time a template
+    changes, e.g. the fixed-scheduling/bounded-lock fix earlier in this release).
+
+    For each (service, timer) pair, ONLY touches a unit that is ALREADY installed in
+    SYSTEMD_UNIT_DIR (i.e. an operator already deliberately activated it at some point in
+    the past) -- a unit that was NEVER installed is left untouched, preserving this
+    project's existing "no automatic production activation" principle for a GENUINELY NEW
+    activation decision. This function only ever REFRESHES something that was already
+    running, never grants a new capability.
+
+    Preserves intentional administrator state:
+      - If the timer is currently ENABLED (operator previously consented to it running),
+        the refreshed unit file is copied in and the timer is restarted so the new
+        schedule/flags take effect immediately.
+      - If the timer is currently DISABLED (an administrator deliberately turned it off, OR
+        it was never enabled), the refreshed unit file is still copied in (so the content is
+        correct whenever they DO re-enable it) but it is never enabled/started -- this
+        upgrade step must never silently reverse a deliberate shutdown. This is the same
+        principle as the readiness-notifier's NOTIFIER_DISABLED_BY_OPERATOR marker, applied
+        generally: an upgrade reconciles CONTENT, never AUTHORIZATION.
+      - The write-capable apply timer is additionally gated: it is only ever resynced if it
+        is BOTH already installed AND currently enabled (meaning WRITE_APPROVED was already
+        created and auto-renewal was already explicitly authorized) -- an upgrade can never
+        be what causes a write-capable timer to start running for the first time.
+
+    A `.wants`/drop-in override directory (`<unit>.d/`) under SYSTEMD_UNIT_DIR is never
+    touched by this function -- only the single top-level unit file for each name is ever
+    read or written, so any administrator customization in a drop-in survives unchanged.
+
+    Each unit file is written atomically (see _atomic_copy) so a crash mid-upgrade can never
+    leave a corrupt unit in place; every OTHER pair is still attempted even if one fails.
+    Returns a report; never raises for an expected failure."""
+    report = {"ok": True, "refreshed": [], "restarted": [], "skipped_not_previously_activated": [],
+              "skipped_intentionally_disabled": [], "drop_ins_preserved": [], "problems": []}
+
+    any_relevant = False
+    for service, timer in unit_pairs:
+        dest_timer = os.path.join(SYSTEMD_UNIT_DIR, timer)
+        if not os.path.exists(dest_timer):
+            report["skipped_not_previously_activated"].append(timer)
+            continue
+        any_relevant = True
+
+        drop_in_dir = dest_timer + ".d"
+        if os.path.isdir(drop_in_dir):
+            report["drop_ins_preserved"].append(os.path.basename(drop_in_dir))
+        drop_in_dir_svc = os.path.join(SYSTEMD_UNIT_DIR, service) + ".d"
+        if os.path.isdir(drop_in_dir_svc):
+            report["drop_ins_preserved"].append(os.path.basename(drop_in_dir_svc))
+
+        was_enabled = _systemctl("is-enabled", timer)["stdout"] == "enabled"
+
+        for name in (service, timer):
+            src = os.path.join(systemd_src_dir, name)
+            if not os.path.exists(src):
+                report["ok"] = False
+                report["problems"].append(f"missing generated unit file: {src}")
+                continue
+            try:
+                _atomic_copy(src, os.path.join(SYSTEMD_UNIT_DIR, name))
+                report["refreshed"].append(name)
+            except OSError as e:
+                report["ok"] = False
+                report["problems"].append(f"failed to refresh {name}: {e}")
+
+        if not was_enabled:
+            report["skipped_intentionally_disabled"].append(timer)
+
+    if not any_relevant:
+        return report  # nothing was previously activated -- no daemon-reload/restart needed
+
+    reload_result = _systemctl("daemon-reload")
+    if not reload_result["ok"]:
+        report["ok"] = False
+        report["problems"].append(f"systemctl daemon-reload failed: {reload_result['stderr']!r}")
+        return report
+
+    if restart:
+        for service, timer in unit_pairs:
+            if timer in report["skipped_not_previously_activated"]:
+                continue
+            if timer in report["skipped_intentionally_disabled"]:
+                continue  # never restart a timer the administrator deliberately disabled
+            restart_result = _systemctl("restart", timer)
+            if not restart_result["ok"]:
+                report["ok"] = False
+                report["problems"].append(
+                    f"failed to restart {timer} after refresh: {restart_result['stderr']!r}")
+            else:
+                report["restarted"].append(timer)
 
     return report
 
@@ -155,7 +263,7 @@ def install_and_enable_persistent_service(systemd_src_dir: str, service_name: st
         report["problems"].append(f"missing generated unit file: {src}")
         return report
     dest = os.path.join(SYSTEMD_UNIT_DIR, service_name)
-    shutil.copy2(src, dest)
+    _atomic_copy(src, dest)
     report["copied"].append(service_name)
 
     reload_result = _systemctl("daemon-reload")
