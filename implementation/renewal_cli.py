@@ -1187,15 +1187,23 @@ def cmd_install_repair(args):
 def cmd_install_rollback(args):
     """Restores config/state from a full backup archive -- an explicit recovery action for
     a FAILED upgrade/repair. Safety-copies the current state first; refuses (raises) a
-    failed-integrity-check archive before touching anything live."""
+    failed-integrity-check archive before touching anything live. Also refuses (by default)
+    to resurrect an already-APPLIED renewal that this restore would make the local ledger
+    forget -- see installer.rollback()'s docstring; pass --allow-replay-risk only after
+    independently confirming that is safe."""
     if not args.yes:
         print(f"This will OVERWRITE live config/state from {args.backup_file}. The CURRENT "
               f"state is safety-copied first. Re-run with --yes to confirm.")
         return 1
     import installer as inst
+    import backup as backup_mod
     archive_path = os.path.join(BACKUP_DIR, args.backup_file)
     try:
-        result = inst.rollback(archive_path, CONFIG_DIR, STATE_DIR)
+        result = inst.rollback(archive_path, CONFIG_DIR, STATE_DIR,
+                                allow_replay_risk=getattr(args, "allow_replay_risk", False))
+    except backup_mod.ReplayRiskError as e:
+        print(f"BLOCKED (replay risk, not an error): {e}")
+        return 1
     except ValueError as e:
         print(f"ERROR: {e}")
         return 1
@@ -2814,6 +2822,11 @@ def main():
         help="Restore config/state from a full backup archive (explicit recovery action)")
     install_rollback_p.add_argument("--backup-file", required=True)
     install_rollback_p.add_argument("--yes", action="store_true")
+    install_rollback_p.add_argument("--allow-replay-risk", action="store_true",
+                                     help="Override the default refusal to restore a backup "
+                                          "that would resurrect an already-APPLIED renewal. "
+                                          "Only pass this after independently confirming it "
+                                          "is safe.")
     install_rollback_p.set_defaults(func=cmd_install_rollback)
 
     sub.add_parser("install-health-check", help="Read-only post-change sanity check"

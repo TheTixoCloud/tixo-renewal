@@ -3,14 +3,17 @@ port/HTTPS-prerequisite checks, and the explicit-trigger-only automatic certific
 """
 import os
 import socket
+import sqlite3
 import stat
 import subprocess
 import sys
+from decimal import Decimal
 
 import pytest
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "implementation"))
 
+import backup as backup_mod
 import installer
 import nodes as nodes_mod
 import renewal_cli
@@ -899,3 +902,83 @@ def test_health_check_normal_zero_exit_is_never_flagged_as_a_lock_conflict(cli_e
     result = installer.health_check(cli_env["config_dir"], cli_env["state_dir"], check_systemd=True)
     assert result["ok"] is True
     assert not any("could not acquire the shared renewal lock" in p for p in result["problems"])
+
+
+# ---------- v1.11.0-rc.2 P0: install-rollback (full archive) had NO replay-risk protection ----
+# Real gap found during acceptance review: backup.restore_db() (single-DB path, used by
+# `rollback`/cmd_rollback) refuses by default to resurrect an already-APPLIED renewal, but
+# installer.rollback() (full ARCHIVE path, used by `install-rollback`/cmd_install_rollback)
+# copied every database straight over live state with NO equivalent check at all.
+
+def test_install_rollback_refuses_to_resurrect_an_already_applied_renewal_for_replay(cli_env):
+    renewal_cli.cmd_install(argparse_namespace())
+    import shadow_monitor as sm
+    db_path = os.path.join(cli_env["state_dir"], "self.sqlite3")
+    sm.open_db(db_path).close()  # create schema (operations table etc.)
+
+    # A full backup taken BEFORE any renewal was ever applied.
+    archive = backup_mod.create_full_backup_archive(cli_env["state_dir"], cli_env["config_dir"],
+                                                       cli_env["backup_dir"], label="pre-application")
+
+    # Now a renewal genuinely gets APPLIED (exactly like the real IR1 incident's outcome).
+    import writer as writer_mod
+    conn = sqlite3.connect(db_path)
+    writer_mod.record_operation_start(conn, "op1", "self", 62, "62|123|1", Decimal("1065"))
+    writer_mod.record_operation_result(conn, "op1", "APPLIED", api_response="ok",
+                                         verified_after_quota_gb=Decimal("1065"))
+    conn.close()
+
+    # Restoring the pre-application archive must be BLOCKED by default.
+    with pytest.raises(backup_mod.ReplayRiskError):
+        installer.rollback(archive, cli_env["config_dir"], cli_env["state_dir"])
+
+    # The live database must be UNTOUCHED -- the APPLIED record must still be there.
+    conn = sqlite3.connect(db_path)
+    op = conn.execute("SELECT status FROM operations WHERE vpsid=62").fetchone()
+    conn.close()
+    assert op == ("APPLIED",), "the restore must not have proceeded -- the record must survive"
+
+    # With the explicit override, it's the operator's deliberate choice.
+    result = installer.rollback(archive, cli_env["config_dir"], cli_env["state_dir"],
+                                 allow_replay_risk=True)
+    assert result["restored_databases"]
+
+
+def test_cmd_install_rollback_refuses_replay_risk_without_the_override_flag(cli_env, capsys):
+    renewal_cli.cmd_install(argparse_namespace())
+    import shadow_monitor as sm
+    db_path = os.path.join(cli_env["state_dir"], "self.sqlite3")
+    sm.open_db(db_path).close()  # create schema (operations table etc.)
+    archive_path = backup_mod.create_full_backup_archive(
+        cli_env["state_dir"], cli_env["config_dir"], cli_env["backup_dir"], label="pre-application")
+    archive_name = os.path.basename(archive_path)
+
+    import writer as writer_mod
+    conn = sqlite3.connect(db_path)
+    writer_mod.record_operation_start(conn, "op1", "self", 63, "63|123|1", Decimal("3321"))
+    writer_mod.record_operation_result(conn, "op1", "APPLIED", api_response="ok",
+                                         verified_after_quota_gb=Decimal("3321"))
+    conn.close()
+
+    rc = renewal_cli.cmd_install_rollback(
+        argparse_namespace(backup_file=archive_name, yes=True, allow_replay_risk=False))
+    assert rc == 1
+    assert "replay" in capsys.readouterr().out.lower()
+    conn = sqlite3.connect(db_path)
+    op = conn.execute("SELECT status FROM operations WHERE vpsid=63").fetchone()
+    conn.close()
+    assert op == ("APPLIED",)
+
+    rc2 = renewal_cli.cmd_install_rollback(
+        argparse_namespace(backup_file=archive_name, yes=True, allow_replay_risk=True))
+    assert rc2 == 0
+
+
+def test_install_rollback_unaffected_when_no_replay_risk_exists(cli_env):
+    """A completely ordinary rollback (no APPLIED operations at risk) must behave exactly as
+    before -- this fix must never block a safe, routine restore."""
+    renewal_cli.cmd_install(argparse_namespace())
+    archive = backup_mod.create_full_backup_archive(cli_env["state_dir"], cli_env["config_dir"],
+                                                       cli_env["backup_dir"], label="routine")
+    result = installer.rollback(archive, cli_env["config_dir"], cli_env["state_dir"])
+    assert result["restored_databases"] or result["restored_config"]

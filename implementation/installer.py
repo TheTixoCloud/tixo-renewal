@@ -326,18 +326,48 @@ def backup_before_change(config_dir: str, state_dir: str, backup_root: str,
     return backup_mod.create_full_backup_archive(state_dir, config_dir, backup_root, label=label)
 
 
-def rollback(archive_path: str, config_dir: str, state_dir: str) -> dict:
+def rollback(archive_path: str, config_dir: str, state_dir: str,
+             allow_replay_risk: bool = False) -> dict:
     """Restores config/state from a full backup archive -- this IS a destructive action by
     design (it is explicitly invoked only to recover from a FAILED upgrade/repair), but it
     is never silent: the CURRENT state is itself safety-copied first (mirroring
     backup.restore_db's existing `.pre-restore` discipline), and every database is integrity-
     verified via backup.restore_full_backup_archive() BEFORE anything live is touched.
+
+    v1.11.0-rc.2 P0 financial-safety fix (real gap found during acceptance review, not a
+    reported incident): backup.restore_db() -- the SINGLE-DATABASE restore path used by
+    `rollback`/cmd_rollback -- has refused by default to resurrect an already-APPLIED
+    renewal since v1.10.13 (see find_applied_operations_at_risk_of_replay's docstring for
+    exactly why that is a genuine duplicate-write risk). This FULL-ARCHIVE restore path had
+    NO equivalent check at all -- it copied every bundled database straight over live state
+    unconditionally. Fixed by running the exact same check, for every bundled database that
+    exists live, BEFORE copying anything. Raises backup.ReplayRiskError (never proceeds) if
+    any already-APPLIED renewal would be forgotten by this restore, unless the caller
+    explicitly passes allow_replay_risk=True after independently confirming it is safe --
+    identical semantics and identical override to the single-database path.
+
     Returns a report of what was restored."""
     import backup as backup_mod
     import tempfile
 
     with tempfile.TemporaryDirectory() as staging:
         extracted = backup_mod.restore_full_backup_archive(archive_path, staging)
+
+        db_dir = os.path.join(staging, "databases")
+        at_risk = []
+        for db_name in extracted["databases"]:
+            live_path = os.path.join(state_dir, db_name)
+            if not os.path.exists(live_path):
+                continue  # nothing live to forget -- this specific db is a pure addition
+            at_risk.extend(
+                backup_mod.find_applied_operations_at_risk_of_replay(
+                    live_path, os.path.join(db_dir, db_name)))
+        if at_risk and not allow_replay_risk:
+            raise backup_mod.ReplayRiskError(
+                f"refusing to restore: {len(at_risk)} already-APPLIED renewal(s) would be "
+                f"forgotten by this restore and could be WRITTEN AGAIN by the next apply "
+                f"cycle: {at_risk}. Pass allow_replay_risk=True only after independently "
+                f"confirming this is safe.")
 
         safety_label = "pre-rollback"
         safety_archive = None
@@ -346,7 +376,6 @@ def rollback(archive_path: str, config_dir: str, state_dir: str) -> dict:
                 config_dir, state_dir, os.path.join(state_dir, "..", "backups"),
                 label=safety_label)
 
-        db_dir = os.path.join(staging, "databases")
         restored_dbs = []
         for db_name in extracted["databases"]:
             dest = os.path.join(state_dir, db_name)
