@@ -1,173 +1,138 @@
-# TixoCloud Control Center v1.11.0-rc.1 — Production Stabilization
+# TixoCloud Control Center v1.11.0 — DRAFT (not yet published)
 
-`renewal_cli.VERSION = "1.11.0"`. Comprehensive production stabilization release following
-several real operational issues manually mitigated directly on IR1/IR2. Every validated
-mitigation is now incorporated into source, installer, upgrade path, and service templates.
+**Status: prepared for final review. NOT tagged, NOT published. Publication is explicitly
+gated on IR2's real production renewal acceptance (pending) and separate owner approval.**
 
-## 1. Lock contention (P0 — real incident: ~42h monitor outage, IR1)
+Validated release candidate: `v1.11.0-rc.3`, commit `5ecf8a5`, package SHA-256
+`ba1ba4987bf1301950436097e353647e05c43dfa0d30f294b028f7cadee0a284` (reproducible, confirmed
+across multiple independent rebuilds). Deployed identically to both IR1 and IR2.
 
-`flock -n` (non-blocking: skip immediately on contention) replaced with a bounded wait:
-`flock -w 120 -E 75`. A run that loses the race now waits up to 120s instead of silently
-skipping; if the lock is still held after that, flock exits with a dedicated code (75,
-`LOCK_CONFLICT_EXIT_CODE`) that is declared via `SuccessExitStatus` so systemd never
-confuses a recoverable contention with a real crash. `TimeoutStartSec` raised accordingly on
-both lock-holding units.
+## Changelog (v1.10.13 → v1.11.0)
 
-## 2. Permanent fixed scheduling (P0, same incident)
+### P0 fixes, each tied to a real production incident
+1. **Lock contention** — `flock -n` (fail-immediately) replaced with bounded wait
+   `flock -w 120 -E 75`, with a dedicated, non-failing exit code for genuine contention.
+   Real incident: ~42h monitor outage on IR1.
+2. **Permanent fixed scheduling** — all six timers moved from relative
+   (`OnBootSec`/`OnUnitActiveSec`, prone to drifting back into lockstep) to fixed
+   `OnCalendar` (Monitor `:0`, Apply `:2`, Hostnet `:4` on a 5-min cadence; Inventory `:1`;
+   Notifier `:6`; Backup daily `:07`), `AccuracySec=1s`, `RandomizedDelaySec=0`.
+3. **Stale-monitor write protection** — `shadow_monitor.compute_monitor_freshness()`;
+   `apply-due` now refuses to compute a NEW live-baseline proposal from stale/invalid
+   monitor data (the durable backlog from v1.10.12 is explicitly unaffected and still
+   honored). Real incident: readiness reported healthy for ~42h while polling had silently
+   stopped.
+4. **Low-usage reset detection** — the reset-shape heuristic now checks post-reset usage
+   against an absolute near-zero floor instead of requiring a ≥10GB absolute drop, which
+   unfairly rejected legitimate resets on small-quota VPS. Real incident: VPS 65 (86GB
+   quota, 8.95GB pre-reset usage).
+5. **Backup permission security** — directories 0700, files 0600, enforced explicitly in
+   code (never relying on umask alone); idempotent remediation of pre-existing insecure
+   backups via `doctor`. Real incident: scheduled archives created 644/world-readable.
+6. **Rollback replay-risk gap** (found during this release's own acceptance review, not a
+   reported incident) — `install-rollback` (full-archive restore) had no protection against
+   resurrecting an already-APPLIED renewal, unlike the single-database `rollback` path since
+   v1.10.13. Fixed with identical refuse-by-default / `--allow-replay-risk` semantics.
+7. **Invalid backup timer `OnCalendar` expression** (found via real `systemd-analyze verify`
+   during this release's own packaged-artifact testing) — a 24h interval's naively-stepped
+   hour value (`00/24`) is rejected outright by systemd; fixed to use the plain daily form
+   for any 24h-multiple interval.
 
-All six timers converted from relative scheduling (`OnBootSec`/`OnUnitActiveSec`, which can
-gradually drift back into lockstep) to fixed `OnCalendar` scheduling with `AccuracySec=1s`,
-`RandomizedDelaySec=0` — Monitor `:0`, Apply `:2`, Hostnet `:4` on the default 5-minute
-cadence (the validated baseline already applied on both production nodes), Inventory `:1`,
-Notifier `:6`, Backup daily at `:07`.
+### Automated systemd lifecycle (closes the "requires manual copying" gap)
+8. **Automated systemd upgrade reconciliation** — `install-upgrade` now automatically
+   refreshes and restarts any ALREADY-activated unit, never activates a new one, never
+   re-enables a deliberately-disabled timer, never touches a `.d/` drop-in, writes
+   atomically. No manual `cp .../systemd/*` step remains for an already-running install.
+9. **Idempotent, conservative obsolete-drop-in reconciliation** — real situation found
+   during IR1/IR2 pre-deployment audit: both nodes carried manually-applied stopgap `.d/`
+   overrides (from before this release existed) that would have silently shadowed fixes #1
+   and #2 above. `reconcile_known_obsolete_dropins()` positively identifies and removes
+   ONLY the exact known-obsolete byte-for-byte patterns; anything else (a different value,
+   a different offset, or a genuine customization like a `PYTHONPATH` override) is left
+   completely untouched and reported for manual review. Verified against the real content
+   captured from both IR1 and IR2 — including IR2's `pythonpath.conf`, confirmed preserved
+   in production.
 
-A real bug was caught during packaged-artifact acceptance testing (not just unit tests):
-`OnCalendar=*-*-* 00/24:07:00` (the naive 24h-stepped form) is rejected outright by systemd
-— a stepped hour value is only valid within 0-23. Fixed to use the plain daily form for any
-24h-multiple interval; a real `systemd-analyze verify` regression test now runs against
-every generated unit.
+### New capability
+10. **Lightweight CPU thermal-throttling reporting** — `hostinfo.get_thermal_throttle_info()`,
+    deduplicated by physical package (never summed across replicated per-thread sysfs
+    counters), distinguishes a historical (flat) throttle count from one currently
+    increasing. Read-only; never touches governors/fans/BIOS/kernel parameters.
+11. Watchdog: lock-conflict detection via each unit's own `ExecMainStatus` (catches exit-75
+    contention that `SuccessExitStatus` deliberately hides from `is-failed`).
+12. Bounded alert-log rotation (10MB cap) — performance-audit finding, not a reported
+    incident.
 
-## 3. Stale-monitor protection (P0 — same incident class)
+## Test results (final, this candidate)
 
-Readiness/`doctor` could report fully healthy for ~42 hours while the monitor had silently
-stopped polling — nothing checked how old the last successful poll actually was.
-`shadow_monitor.compute_monitor_freshness()` closes this: FRESH/STALE/MISSING/INVALID,
-configurable threshold (default 30min). `doctor`/`status` report it explicitly; `apply-due`
-skips computing a NEW live-baseline renewal proposal while stale (never acts on old
-evidence), while the durable backlog (v1.10.12) — already-detected evidence captured while
-fresh — is explicitly unaffected and keeps being honored. Resumes automatically once a fresh
-poll lands; never needs manual re-arming.
+**1519 passed, 1 skipped, 0 failed.** The 1 skip is the real Textual-Pilot TUI runtime test,
+skipped only because `textual` isn't installed in the main test environment — it was
+installed in an isolated venv and genuinely passed 8/8 there, closing a limitation disclosed
+since v1.10.13 (previously syntax-verified only).
 
-## 4. Low-usage reset detection (P0 financial — real incident: VPS 65)
+## Security audit
 
-A legitimate monthly reset (old quota 86GB, pre-reset usage 8.95GB) was silently rejected as
-"not reset-like" because the old heuristic required an absolute 10GB usage drop before
-considering anything a reset — unfairly penalizing small-quota VPS whose entire allowance
-never reaches 10GB. Fixed to check post-reset usage against an absolute near-zero floor
-(matching Virtualizor's actual reset-to-~0 behavior) instead of the size of the drop. All 14
-real production fixtures (VPS 62/63/64/65/68/69/70/71/72/119/121, IR2-11/13/14) verified
-against the exact formula pipeline.
+No `shell=True`/`eval`/`exec`/`pickle`/`os.system` anywhere. All Virtualizor API calls use
+`urllib.request.urlopen` with Python's default (verifying) TLS context. Credentials
+redacted from error output, stored 0600. One real finding this cycle (backup permissions,
+#5 above) — fixed and verified against production.
 
-## 5. Backup permission security (P0 — real incident: 644 world-readable archives)
+## Performance audit
 
-Backup directories are now explicitly `chmod 0700` and backup files `0600` in code
-(`backup_db`, `create_full_backup_archive`, `restore_db`'s safety copies,
-`encrypt_backup_file`) — never relying on umask alone, since `backup`/`backup-full` run
-interactively too, outside any systemd context. `UMask=0077` added to the backup service as
-defense in depth. New `harden_existing_backups()` remediation runs idempotently from
-`doctor`, fixing any backup left over from a pre-v1.11.0 install. `doctor` now distinguishes
-database-only snapshots from full archives.
+DB indexes present on every hot query path. One real finding (unbounded alert log) — fixed
+with rotation.
 
-## 6. Watchdog: lock-conflict detection
+## Installation / upgrade / rollback — verified without undocumented manual intervention
 
-A lock-contention timeout (exit 75) does not fail the unit by design, so the ordinary
-`is-failed` check can never see it. `service_activation.check_recent_lock_conflicts()`
-reads each lock-sharing unit's own last-exit-code property instead, wired into
-`installer.health_check` (only when the relevant timer is enabled) so `doctor` and the
-readiness notifier's existing dedup/push machinery surface it automatically.
+- **Fresh install**: generates unit templates; first activation remains an explicit,
+  deliberate operator action (unchanged principle since v1.10.3) — this is a design
+  decision, not an oversight.
+- **Upgrade of an already-activated install**: fully automated — code swap +
+  `install-upgrade` alone resyncs systemd units, reconciles obsolete drop-ins, and restarts
+  affected timers. Verified end-to-end on both IR1 and IR2 in production.
+- **Rollback**: `install-rollback`/`rollback`, both with replay-risk protection by default.
+- **Reinstall after uninstall**: verified (earlier acceptance round) to preserve
+  credentials/config/policy across a real packaged-artifact uninstall→reinstall cycle.
 
-## 7. Lightweight hardware/thermal monitoring (new)
+## Complete acceptance matrix
 
-Real observations: IR1 packages at 73C/76C (one with historical throttling), IR2 at
-93C/90C (throttling detected). `hostinfo.get_thermal_throttle_info()` reads each PHYSICAL
-package's cumulative throttle count exactly once (dedup by physical package id — the sysfs
-counter is replicated across every logical thread sharing a package, so summing across
-`cpuN` entries would massively over-count), and with a persisted state file distinguishes a
-historical (cumulative, flat) count from one that increased since the last check.
-Read-only throughout; never touches governors, fans, BIOS, or kernel parameters.
+| Requirement | Status |
+|---|---|
+| Lock contention / bounded wait | ✅ Fixed, tested (real `flock` subprocess + production) |
+| Fixed staggered scheduling, all 6 timers | ✅ Fixed, tested (`systemd-analyze verify` + production `systemctl cat`) |
+| Stale-monitor write protection | ✅ Fixed, tested |
+| Low-usage reset detection | ✅ Fixed, tested (14 fixtures + real VPS 65/87 production renewals) |
+| Backup permission security | ✅ Fixed, tested (production: IR1 26→26 files, IR2 18→18 files corrected) |
+| Automated systemd upgrade (no manual copy) | ✅ Implemented, tested, verified in production on both nodes |
+| Obsolete drop-in reconciliation | ✅ Implemented, tested against real IR1/IR2 content, verified in production |
+| Rollback replay protection (both paths) | ✅ Fixed, tested |
+| Watchdog lock-conflict detection | ✅ Implemented, tested |
+| Thermal throttling reporting | ✅ Implemented, tested, cross-validated against real IR1/IR2 sysfs data |
+| Historical missed-renewal reconciliation | ✅ Pre-existing (v1.10.12), reconfirmed on both nodes (no missed resets found) |
+| Concurrent traffic purchase protection | ✅ Pre-existing, reconfirmed (17 engine tests) |
+| VPS identity lifecycle | ✅ Pre-existing, reconfirmed |
+| IR1 real production renewal acceptance | ✅ **PASSED** (VPS 87, exact formula match, exactly-once, 2026-12-04) |
+| IR2 real production renewal acceptance | ⏳ **PENDING** — deployment complete and fully verified; awaiting a natural reset |
 
-## 8. Performance: bounded alert log
+## Known limitations
 
-`readiness-alerts.log` was appended to forever. Normally slow-growing (dedup means only
-genuinely new alerts are written) but not actually bounded — one size-based rotation (10MB
-cap) keeps it bounded without losing recent history.
+- Bond/multi-uplink hostnet aggregation not implemented (matches both nodes' real
+  single-interface configuration; bonds deliberately excluded from auto-suggestion).
+- Fresh-install systemd activation remains a deliberate manual step by design, not
+  automated — only an already-activated install's upgrades are automated.
+- IR1/IR2 sustained high CPU package temperatures (IR2 up to 96°C observed) are a disclosed,
+  ongoing physical-infrastructure condition, unrelated to this software; throttle counters
+  remain static (no active throttling) across the entire observation period including
+  through this deployment.
 
-## Security audit (no changes needed)
+## Rollback (if ever needed)
 
-- No `shell=True`, `eval`, `exec`, `pickle`, or `os.system` anywhere in the codebase.
-- All Virtualizor API calls use `urllib.request.urlopen` with Python's default (verifying)
-  TLS context — no certificate/hostname verification bypass found anywhere.
-- Credentials/secrets already redacted from error messages (`writer.py`) and stored at 0600
-  (`credentials.py`) prior to this release; both reconfirmed still correct.
-- DB indexes already present on every hot query path (operations, snapshots, audit events,
-  hostnet samples, inventory events, rate-limiting, web sessions).
+`install-rollback --backup-file <pre-upgrade-archive> --yes` (blocked by default if it
+would replay a completed renewal; `--allow-replay-risk` only after independent confirmation
+— never used in this deployment).
 
-## Already implemented and verified (prior releases, reconfirmed this cycle)
+## Publication gate
 
-- Missed-renewal recovery/reconciliation (durable checkpoints, `reconcile-stale-renewals`,
-  crash-recovery across interrupted API calls) — v1.10.12, extensive existing test coverage.
-- VPS identity lifecycle (reused-ID detection, identity conflicts, inventory freshness) —
-  `inventory.py`/`shadow_monitor.py`, 42 existing tests.
-- Backup/restore replay-risk protection, VPS creation-date inventory, independent
-  notifier watchdog — v1.10.13.
-
-## Known limitation (not addressed this cycle — flagged, not fabricated)
-
-Host network monitoring (section 10) monitors exactly one administrator-selected physical
-interface per node, matching both real production nodes (IR1 `ens1f1`, IR2 `eno50`). Bond/
-multi-uplink AGGREGATION across several physical interfaces simultaneously is not
-implemented — bonds are deliberately excluded from auto-suggestion to avoid ambiguity, but
-can still be manually configured as a single monitored interface. This is an existing,
-disclosed scope boundary, not a regression.
-
-## Regression
-
-Full suite: 1504 passed. Reproducible build confirmed via two independent builds producing
-an identical SHA-256: `812a99866f415425a6a0ff7e12e4f4739a98a4e90763eb137d2dbb4c0bf93f73`.
-
-## Upgrade guide
-
-Standard offline procedure (unchanged from v1.10.13): download + verify checksum → scp to
-node → re-verify on node → `backup-full` (explicit) → extract new package, copy
-`lib/*.py`+`bin/*.py` over the existing install → `install-upgrade`.
-
-**New in this release:** `install-upgrade` regenerates the systemd unit *templates* under
-`install_dir/systemd/` (now with the fixed OnCalendar schedule and bounded lock flags), but
-does **not** automatically re-copy them into `/etc/systemd/system/` for an existing,
-already-activated install — that has always been a separate, explicit step in this project
-(`install-health-check`'s self-heal only re-copies a timer that is currently unhealthy).
-**To actually apply the new fixed scheduling and bounded-lock flags to an already-running
-production timer**, an operator must explicitly re-copy the regenerated unit files and
-`daemon-reload`:
-```
-sudo cp <install_dir>/systemd/virt-renewal-{monitor,apply,hostnet-sync}.{service,timer} \
-        <install_dir>/systemd/virt-renewal-{inventory-sync,readiness-notifier,backup}.{service,timer} \
-        /etc/systemd/system/
-sudo systemctl daemon-reload
-sudo systemctl restart virt-renewal-monitor.timer virt-renewal-apply.timer \
-        virt-renewal-hostnet-sync.timer virt-renewal-inventory-sync.timer \
-        virt-renewal-readiness-notifier.timer virt-renewal-backup.timer
-```
-This is an explicit, reviewable, state-changing production action — intentionally not
-automated, consistent with every other systemd activation step in this project.
-
-## Rollback guide
-
-`install-rollback --backup-file <pre-upgrade-archive> --yes` restores config/state from the
-explicit pre-upgrade backup taken by `install-upgrade` itself. If the new systemd units were
-also manually re-copied per the upgrade guide above, re-copy the OLD unit files from that
-same backup archive's `config/` extraction (or simply re-run `install-upgrade` after
-rolling back the code, which regenerates templates matching the restored version) and
-`daemon-reload` again.
-
-## Configuration migration
-
-None required. `monitor-health-settings.json` (new, optional) defaults to a 30-minute
-staleness threshold if absent — no action needed unless a different threshold is wanted.
-
-## Production readiness checklist
-
-- [x] All P0 production incidents (lock contention, scheduling drift, stale-monitor
-      silence, low-usage financial miscalculation, backup permissions) fixed with real,
-      falsifiable regression tests.
-- [x] Full regression suite green (1504 passed).
-- [x] Reproducible build confirmed.
-- [x] Real packaged-artifact testing (not just unit tests) for every new systemd template
-      and the freshness guard, catching one real bug (invalid OnCalendar expression) along
-      the way.
-- [ ] Production deployment to IR1/IR2 — **NOT performed as part of this release engineering
-      pass.** Per explicit production-safety instruction, any production deployment or
-      state-changing operation requires separate explicit approval. This is a materially
-      larger change than v1.10.13 (new lock semantics, new scheduling model, a new
-      freshness gate that can skip live-baseline detection) and should go through its own
-      IR1/IR2 pre-deployment state recheck before publication, exactly as v1.10.13 did.
+Per explicit instruction: **v1.11.0 Stable is NOT tagged or published.** Publication
+requires IR2's genuine production renewal acceptance gate to pass and separate owner
+review of the final report.
