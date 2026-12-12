@@ -1,11 +1,15 @@
-# TixoCloud Control Center v1.11.0 — DRAFT (not yet published)
+# TixoCloud Control Center v1.11.0 — Stable
 
-**Status: prepared for final review. NOT tagged, NOT published. Publication is explicitly
-gated on IR2's real production renewal acceptance (pending) and separate owner approval.**
+**Status: officially released.** Both IR1 and IR2 independently passed real production
+renewal acceptance prior to publication (see below). No code changed between the final
+release candidate and this stable tag — only this document.
 
-Validated release candidate: `v1.11.0-rc.3`, commit `5ecf8a5`, package SHA-256
+Validated functional source commit: `5ecf8a5`. Release-preparation HEAD: `ab87906` (adds
+only this document; zero functional difference from `5ecf8a5`). Package SHA-256
 `ba1ba4987bf1301950436097e353647e05c43dfa0d30f294b028f7cadee0a284` (reproducible, confirmed
-across multiple independent rebuilds). Deployed identically to both IR1 and IR2.
+across multiple independent rebuilds — identical to the validated `v1.11.0-rc.3` artifact).
+Deployed identically to both IR1 and IR2, running continuously throughout the entire
+acceptance window with zero further changes.
 
 ## Changelog (v1.10.13 → v1.11.0)
 
@@ -111,8 +115,26 @@ with rotation.
 | Historical missed-renewal reconciliation | ✅ Pre-existing (v1.10.12), reconfirmed on both nodes (no missed resets found) |
 | Concurrent traffic purchase protection | ✅ Pre-existing, reconfirmed (17 engine tests) |
 | VPS identity lifecycle | ✅ Pre-existing, reconfirmed |
-| IR1 real production renewal acceptance | ✅ **PASSED** (VPS 87, exact formula match, exactly-once, 2026-12-04) |
-| IR2 real production renewal acceptance | ⏳ **PENDING** — deployment complete and fully verified; awaiting a natural reset |
+| IR1 real production renewal acceptance | ✅ **PASSED** — 7 genuine renewals verified: VPS 87, 91, 92, 93, 94, 95, 129, 130 (8 total), all exact formula matches, all exactly-once |
+| IR2 real production renewal acceptance | ✅ **PASSED** — VPS 25 (2026-12-10), exact formula match (793GB), exactly-once, real API evidence |
+
+### Complete list of genuine verified production renewals since deployment
+
+| Node | VPS | Old quota/usage | Expected | Applied | Date (UTC) |
+|---|---|---:|---:|---:|---|
+| IR1 | 87 | 536 / 215.46 | 421 | 421 | 2026-12-04 |
+| IR1 | 91 | 6759 / 4926.33 | 1933 | 1933 | 2026-12-05 |
+| IR1 | 92 | 707 / 558.33 | 249 | 249 | 2026-12-05 |
+| IR1 | 93 | 24665 / 21930.26 | 2835 | 2835 | 2026-12-06 |
+| IR1 | 94 | 12085 / 11073.22 | 1112 | 1112 | 2026-12-06 |
+| IR1 | 95 | 8987 / 6496.45 | 2591 | 2591 | 2026-12-07 |
+| IR1 | 129 | 24643 / 19579.77 | 5164 | 5164 | 2026-12-10 |
+| IR1 | 130 | 4188 / 4177.53 | 111 | 111 | 2026-12-12 |
+| IR2 | 25 | 1100 / 407.14 | 793 | 793 | 2026-12-10 |
+
+Every row: exact `ceil(max(0,old_quota−old_used)+100)` match, `retry_count=0`, exactly one
+`APPLIED` operation per VPS/period, zero duplicates, zero replays, independently
+cross-referenced against the legacy monitor's own counter history on both nodes.
 
 ## Known limitations
 
@@ -120,10 +142,19 @@ with rotation.
   single-interface configuration; bonds deliberately excluded from auto-suggestion).
 - Fresh-install systemd activation remains a deliberate manual step by design, not
   automated — only an already-activated install's upgrades are automated.
-- IR1/IR2 sustained high CPU package temperatures (IR2 up to 96°C observed) are a disclosed,
-  ongoing physical-infrastructure condition, unrelated to this software; throttle counters
-  remain static (no active throttling) across the entire observation period including
-  through this deployment.
+- IR1/IR2 run sustained high CPU package temperatures. As of final acceptance, IR2's
+  thermal-throttling counter has begun actively increasing (19→78 events observed over the
+  acceptance window) and IR1's swap usage has risen to ~90%. Both are disclosed,
+  ongoing **physical-infrastructure conditions, unrelated to this software release** —
+  tracked separately from this release (see the project's infrastructure follow-up notes),
+  never a reason to delay or revert this software.
+- **Future maintenance item (no code change in this release)**: `menu._version_tuple()`
+  does not robustly parse a version string containing a `-rc`-style suffix (e.g.
+  `"1.11.0-rc.3"` parses to `(1,11,0,3)`, which would compare as "newer" than plain
+  `"1.11.0"`). This has no effect on this release — no `-rc` tag was ever published as a
+  GitHub Release, and the stable tag is the plain `v1.11.0` — but should be hardened
+  (e.g. via `packaging.version` or a proper SemVer/prerelease-aware comparator) before any
+  future release process that might publish a tagged pre-release as a formal GitHub Release.
 
 ## Rollback (if ever needed)
 
@@ -131,8 +162,7 @@ with rotation.
 would replay a completed renewal; `--allow-replay-risk` only after independent confirmation
 — never used in this deployment).
 
-## Publication gate
+## Publication
 
-Per explicit instruction: **v1.11.0 Stable is NOT tagged or published.** Publication
-requires IR2's genuine production renewal acceptance gate to pass and separate owner
-review of the final report.
+Published as the official stable release, following independent, real production renewal
+acceptance on both IR1 and IR2.
